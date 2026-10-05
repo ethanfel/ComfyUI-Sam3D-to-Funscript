@@ -2,21 +2,71 @@
 
 Open **Folder Processing Timeline**, set the library folder and enable **include_subfolders**, then run **prepare** once. Open its workspace and choose the **Civitai browser** tab. Use the top-level library folder if you want all of its profiles and categories included.
 
+The [Tampermonkey library companion](../tampermonkey/README.md) adds queue, category and saved-status controls to Civitai's own website. It connects to this same library and processing queue. Install it from `/sam3d_funscript/civitai-companion.user.js` on your ComfyUI server after restarting with the updated node pack. The companion saves selections to the queue; start processing, review drafts and approve funscripts in the Folder workspace.
+
 ## Existing downloads
 
 The initial **Already downloaded** view works without contacting Civitai. It recognizes filenames containing `_civitai_<video ID>_`, including the userscript's `original`, `fullsize`, legacy `playback` and browser duplicate suffixes. Existing folders become category choices. Matching base or multi-axis funscripts mark clips as scripted. Multiple local copies of the same ID are grouped, with a local-copy selector.
 
-Existing files are reused when the same Civitai ID is selected again. Selecting a different destination category does not move an existing local copy. Open it for review to import its scripts and refine it using the ordinary timeline. Approving an existing clip saves beside its current video, with the usual backup and revision checks when replacing scripts.
+Existing files are reused when the same Civitai ID is selected again. Choosing a category selects a destination; use **Apply category** on the card to move an existing local copy and its saved funscripts together. **+ Add category → Add & apply** creates a new destination and applies it to that card. By default, these are single-card actions. When there are several copies, the local-copy selector determines which one moves. Draft curves, review labels, approval status, script versions and clip identity are kept. Existing destination files are never overwritten. Queued clips have their destination updated in place, and temporary clips keep their staging files until approval. An actively downloading or processing clip must finish before its category can be applied. These controls require the updated backend and a reload of the main ComfyUI tab. Open it for review to import its scripts and refine it using the ordinary timeline. Approving an existing clip saves beside its current video, with the usual backup and revision checks when replacing scripts.
+
+To share a card's category and queue action, select the clips and tick **Also apply to N other selected clips** above a card's category. The option covers that card plus every selected clip, including other result pages. Choosing a category updates their planned destinations; **Apply category** also moves selected local copies with their funscripts and updates existing queued destinations. **+ Add category** creates the category once and applies it to the same group. **Add N clips to queue** queues that group with the card's category, without starting processing or duplicating existing queue rows. Successful queue additions leave the selection; failed changes stay selected and show an error for retry. Category changes keep the selection so you can queue it next. The option turns off when the selection is cleared or fully queued.
 
 ## Discover and select
 
 Choose **Browse Civitai**, a site, ratings, sort and period, then **Browse videos**. **Ratings** defaults to **All ratings**; select PG, PG-13, R, X or XXX to narrow the feed. The choice is remembered for this folder. Changing it clears the loaded pages; click **Browse videos** to start again. Results retain the API's order. Creator is an exact username; Video ID can open an exact item. Local filters show new, downloaded, scripted/processed, ignored, or **Temporary · awaiting review** clips.
 
-**Navigation → Infinite scroll** loads the next results as you approach the bottom, keeping existing cards and their playing previews. **Navigation → Pages** shows one page at a time: use **Next page** to skip top results and **Previous page** to return. Visited pages are cached, and selections survive page changes. The mode is remembered for the workspace and works in the feed, post/creator galleries and local downloads. Civitai pages contain up to 24 results before local filtering; local pages contain 48 matching videos. Filtering can leave a remote page empty: page mode keeps its boundary, while infinite scroll continues looking for matching results. On a loading error, automatic requests pause until **Retry loading**. **Browse videos** starts a fresh set of pages for the chosen filters.
+**Last 2 months**, **Last 3 months**, and **Last 6 months** filter by the video date
+reported by Civitai. Choosing one switches Sort to **Newest**; loading ends when
+the results reach that date cutoff. The cutoff uses calendar months (clamped to
+the last valid day for shorter months) and stays fixed while paging. Undated
+results are omitted. Tags, ratings and creator filters still apply.
+
+Civitai's [images API](https://github.com/civitai/civitai/blob/main/src/pages/api/v1/images/index.ts)
+only accepts Day, Week, Month, Year and AllTime. The added choices filter a Year
+feed locally. You can change Sort back to a popularity order; that preserves
+Civitai's Year ranking rather than inventing a two- or three-month popularity
+score. After three consecutive pages without matching dates, automatic loading
+pauses at **Continue searching**. Cached pages, gallery Back and selections are
+preserved. These date options require only a workspace refresh.
+
+**Navigation → Infinite scroll** loads the next results as you approach the bottom, keeping existing cards and their playing previews. **Navigation → Pages** shows one page at a time: use **Next page** to skip top results and **Previous page** to return. Visited pages are cached, and selections survive page changes. The mode is remembered for the workspace and works in the feed, post/creator galleries and local downloads. Civitai pages contain up to 24 results before local filtering; local pages contain 48 matching videos. Filtering can leave a remote page empty: page mode keeps its boundary, while infinite scroll continues looking for matching results. Temporary Civitai errors (429, 502, 503 or 504) retry at most twice, with a visible status message. Short server-requested delays are respected; delays above ten seconds require a manual retry. Changing filters, going Back or leaving the browser cancels retries. After a loading error persists, automatic requests pause until **Retry loading**. Existing loaded pages and selections are kept. **Browse videos** starts a fresh set of pages for the chosen filters.
 
 The browser uses Civitai's video metadata API with its normal access controls. Browse requests send an explicit rating filter with your saved API key; without that filter the API defaults to PG even when authenticated. Exact-ID download lookups include all non-blocked ratings so they can find an already selected clip. Civitai still decides which results your account and region can access. Available sorts are Most Reactions, Most Comments, Most Collected, Newest and Oldest. API results can differ from a signed-in website feed. The integration does not copy website login cookies or bypass access checks. If the selected site rejects access or redirects its API, choose another offered site address or configure your Civitai API key.
 
 Browsing filters are grouped under **Find clips**. Expand **Find by creator or video ID** for an exact search. **Destination category** sits beside the filters on wide screens and below them in compact windows; expand **+ New category** to add a destination, including nested paths such as `September/Dance`. The **Show** filter and selection actions sit above the results.
+
+Use **Find clips → Tags · match any** to search Civitai tags directly, without opening a video first. Type a name such as `realistic`, then click a suggestion or use the arrow keys and Enter. Selecting a tag immediately browses matching videos with your current site, rating, sort, period and creator filter; the exact Video ID is cleared. Keep selecting suggestions or card tags to add more filters. Selected tags appear as chips beside the search field. Civitai matches **any** selected tag (OR), not all tags together; this follows its [search implementation](https://github.com/civitai/event-engine-common/blob/main/feeds/images.feed.ts#L595-L598). Click a chip’s **×** to remove just that tag, **Clear tags** to remove all, or **Back** to restore the previous results and tags. Typing alone does not apply a filter.
+
+Suggestions use Civitai's [media tag lookup](https://github.com/civitai/civitai/blob/main/src/server/routers/tag.router.ts) and your saved API key. Typing is debounced, older requests are cancelled, and up to 64 recent searches are cached for ten minutes in the open workspace, separately for each site and rating. This lookup does not scan or load local videos. An empty result or API failure appears under the field; Enter retries. Restart ComfyUI after installing the server change, then refresh the workspace.
+
+Each card also shows **Civitai tags** as clickable chips. Click **realistic**, for
+example, to browse videos with that Civitai tag ID. Your selected site, rating,
+sort, period (Day, Week, Month, etc.) and creator filter are kept. The exact Video
+ID is cleared so the search can find other videos. **Tags · realistic** identifies
+the active search. Its results use the usual selection, download, processing
+queue, completed-video filter and page/infinite-scroll controls.
+
+Changing period or sorting keeps all selected tags; use **Refresh gallery** to load the new
+results. **Back** restores the prior results, filters, loaded pages and scroll
+position. **Clear tags** starts an untagged search with the current filters.
+Clicking a tag opens results; it does not download them automatically.
+Tag filtering is performed by Civitai's search index. Its separately returned
+display tags may be incomplete, so an absent displayed tag does not discard a
+clip or reject the page. Changing Day/Week/Month keeps all selected tags and starts fresh
+pagination; Civitai's result order and cursor are preserved.
+
+Tags supplied in a results page require no per-card request. **Load tags** fetches
+missing Civitai tags only when clicked, and **Refresh** explicitly updates them.
+**Show all tags** expands longer lists. Remote IDs and names are cached in the
+shared Civitai metadata file; the browser retains at most 256 fetched tag lists.
+These source tags are kept separate from edited/local tagger labels. A tag-only
+lookup does not mark creator/post metadata recovery as complete. This feature
+requires a ComfyUI restart after installing its server changes; active processing
+is not restarted by installation.
+
+Tag filters and inline tag data use the `tags` and `withTags` parameters of
+Civitai's [images endpoint](https://github.com/civitai/civitai/blob/main/src/pages/api/v1/images/index.ts).
 
 Each card offers **Same post** for videos uploaded into the same Civitai gallery, and **More from this creator** for that author's videos. Follow either link from the results or another gallery; **Back** restores the previous results, loaded pages, filters and scroll position. Selections stay available for the queue. Gallery requests use the selected site, rating filter and saved API key, cover all time, and fetch videos only. Older local downloads resolve their post or author from the exact Civitai video ID on demand. Missing or inaccessible metadata produces an error rather than an unrelated gallery. Opening a gallery does not download clips. Post filtering and post IDs use Civitai's [images endpoint](https://github.com/civitai/civitai/blob/main/src/pages/api/v1/images/index.ts) and [response fields](https://github.com/civitai/civitai/blob/main/src/server/services/image-search.service.ts).
 
@@ -44,6 +94,8 @@ Select cards, check the clip names in the selection strip, and click **Add selec
 The queue shows **Waiting**, **Downloading**, **Generating funscript**, **Ready for review**, and failures. Add more clips while it runs, use **Do next** to prioritize a waiting clip, or **Remove** to take an inactive clip out of the queue without deleting its files. **Pause after current clip** keeps completed work and the remaining list. **Retry** puts a failed, deferred, or interrupted clip back into the waiting list. A clip open in another editor is deferred to protect its edits.
 
 After the ComfyUI job is accepted, the queue runs on the server even if the workspace closes. ComfyUI must stay running. The list and drafts survive restarts; interrupted work requires Retry/Resume. Download errors do not prevent later clips from running.
+
+Each saved queue change also commits a recovery copy in ComfyUI's local `user/sam3d_funscript_recovery/` directory, independently of the output folder. The copy includes queue order, destination categories, review metadata and set-aside choices; it retains the previous snapshot too. Missing or damaged folder records restore from the latest verified copy automatically. A normal restart keeps the queue and marks unfinished work interrupted. **Prepare** restores an available copy instead of starting an empty queue, and refuses to reset a library with surviving review records when no recovery copy exists. Keep the local user directory in your backups. If the output drive is unavailable, reconnect it before continuing; recovery does not recreate the missing drive. Existing libraries get their first recovery copy when opened after installing this update.
 
 Choose **Review ready clips**, or **Review** on one queue row, to inspect and refine drafts. Approval remains separate: processing does not automatically approve clips or sort them into categories. **Clear finished** removes completed queue rows and keeps their files and scripts.
 

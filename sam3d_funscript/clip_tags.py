@@ -41,7 +41,7 @@ def edit_tags(decision, tags):
     decision['tag_excluded'] = sorted((set(decision.get('tag_excluded', [])) | (automatic - tags)) - tags)
 
 
-def civitai_tags(identifier, site, token):
+def civitai_tag_data(identifier, site, token):
     from .civitai_library import SITES, fetch_json, video_id
     if site not in SITES: raise ValueError('Choose a supported Civitai site.')
     identifier = video_id(identifier)
@@ -52,9 +52,14 @@ def civitai_tags(identifier, site, token):
         data = payload['result']['data']
         if isinstance(data, dict): data = data['json']
         if not isinstance(data, list): raise TypeError()
-        return normalize_tags([tag['name'] for tag in data if isinstance(tag, dict) and isinstance(tag.get('name'), str)])
+        return data
     except (KeyError, TypeError) as error:
         raise ValueError('Civitai did not return tag data. Its tag API may have changed.') from error
+
+
+def civitai_tags(identifier, site, token):
+    return normalize_tags([tag['name'] for tag in civitai_tag_data(identifier, site, token)
+                           if isinstance(tag, dict) and isinstance(tag.get('name'), str)])
 
 
 def model_directory():

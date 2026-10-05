@@ -20,14 +20,33 @@ export function evaluate(actions, time) {
     return a.pos + (b.pos - a.pos) * (time - a.at) / (b.at - a.at);
 }
 
-export function validateReference(data) {
+export function validateReference(data, {unbounded=false}={}) {
     if (!Array.isArray(data?.actions) || !data.actions.length) throw new Error("Reference needs an actions array");
     let previous=-1;
     for (const a of data.actions) {
-        if (!Number.isInteger(a.at) || a.at<=previous || !Number.isInteger(a.pos) || a.pos<0 || a.pos>100) throw new Error("Reference actions require increasing integer milliseconds and positions 0–100");
+        if (!Number.isSafeInteger(a.at) || a.at<=previous || !Number.isSafeInteger(a.pos) || (!unbounded&&(a.pos<0||a.pos>100))) throw new Error(unbounded?"Source curve needs increasing integer milliseconds and finite integer positions":"Reference actions require increasing integer milliseconds and positions 0–100");
         previous=a.at;
     }
     return data.actions.map(a=>({at:a.at,pos:a.pos}));
+}
+
+// Keep the editable source separate from its bounded playback commands. Insert
+// rail crossings before clipping: clamping endpoints alone would change the
+// ramp timing and erase the flat portion of an out-of-range stroke.
+export function clampActions(input) {
+    const actions=validateReference({actions:input},{unbounded:true}),result=new Map();
+    const add=(at,pos)=>result.set(at,{at,pos:Math.max(0,Math.min(100,roundEven(pos)))});
+    for(let i=0;i<actions.length;i++) {
+        const b=actions[i],a=actions[i-1];
+        if(a&&a.pos!==b.pos)for(const rail of [0,100]) {
+            if(rail>Math.min(a.pos,b.pos)&&rail<Math.max(a.pos,b.pos)) {
+                const at=roundEven(a.at+(b.at-a.at)*(rail-a.pos)/(b.pos-a.pos));
+                if(at>a.at&&at<b.at)add(at,rail);
+            }
+        }
+        add(b.at,b.pos);
+    }
+    return [...result.values()].sort((a,b)=>a.at-b.at);
 }
 
 export function referenceAgreement(actions, reference, first, last) {
@@ -61,8 +80,8 @@ export function simplify(times, values, tolerance) {
 // Reduce commands on the final integer, piecewise-linear curve. A zero budget
 // uses integer cross products: floating interpolation noise cannot alter motion.
 // Nonzero budgets are vertical position errors at the ORIGINAL timestamps.
-export function reduceActions(input, {tolerance=0, start=0, end=input.at(-1)?.at??0, protectedTimes=[]}={}) {
-    const actions=validateReference({actions:input}), n=actions.length;
+export function reduceActions(input, {tolerance=0, start=0, end=input.at(-1)?.at??0, protectedTimes=[], unbounded=false}={}) {
+    const actions=validateReference({actions:input},{unbounded}), n=actions.length;
     if(!Number.isFinite(tolerance)||tolerance<0||tolerance>100||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<start)
         throw new Error("Reduction needs a valid range and a position tolerance between 0 and 100.");
     if(!Array.isArray(protectedTimes)||protectedTimes.some(t=>!Number.isFinite(t)))throw new Error("Protected boundaries must be finite timestamps.");
@@ -259,7 +278,11 @@ function adaptiveMotion(project, offset) {
 const automaticCache=new WeakMap();
 export function motionForAxis(project, axis, component=project.config.axis_settings[axis].component, calibration) {
     const offset=axis.startsWith("R")?3:0;
-    if(component!=="auto")return {raw:project.raw.map(row=>row[component+offset]),processed:project.processed.map(row=>row[component+offset]),spans:[]};
+    if(component!=="auto"){
+        const origin=component+offset===0?project.metadata.image_motion?.signal_origin??0:0;
+        const sample=row=>Number.isFinite(row[component+offset])?row[component+offset]-origin:null;
+        return {raw:project.raw.map(sample),processed:project.processed.map(sample),spans:[]};
+    }
     let cache=automaticCache.get(project);
     if(!cache||cache.source!==project.processed||cache.gap!==project.config.max_gap_ms){cache={source:project.processed,gap:project.config.max_gap_ms};automaticCache.set(project,cache);}
     const s=project.config.axis_settings[axis],adaptive=(calibration??s.calibration)==="adaptive"&&(calibration!==undefined||s.auto_fit),key=`${offset}:${adaptive}`;
@@ -324,7 +347,7 @@ export function invertAxis(project, axis) {
     };
 }
 
-export function rebuildAxis(project, axis) {
+export function rebuildAxis(project, axis, {unbounded=false}={}) {
     const s = project.config.axis_settings[axis];
     const motion=motionForAxis(project,axis),source=motion.processed;
     const times = project.times_ms.map(roundEven), runs = [];
@@ -338,7 +361,7 @@ export function rebuildAxis(project, axis) {
     const actions = [];
     for (const [a, b] of runs) {
         const t = times.slice(a, b);
-        const values = source.slice(a, b).map((value,i) => roundEven(Math.max(0, Math.min(100,axisValue(motion,s,a+i)))));
+        const values = source.slice(a, b).map((value,i) => {const position=axisValue(motion,s,a+i);return roundEven(unbounded?position:Math.max(0,Math.min(100,position)));});
         if (actions.length && t[0] > actions.at(-1).at + 1) actions.push({at: t[0] - 1, pos: actions.at(-1).pos});
         for (const i of simplify(t, values, project.config.tolerance)) actions.push({at: t[i], pos: values[i]});
     }
@@ -347,7 +370,7 @@ export function rebuildAxis(project, axis) {
     const end = roundEven(project.metadata.duration_ms);
     if (end > actions.at(-1).at) actions.push({at: end, pos: actions.at(-1).pos});
     const protectedTimes=runs.flatMap(([a,b])=>[times[a]-1,times[a],times[b-1]]);
-    return {version: "1.0", inverted: false, range: 100, actions:reduceActions(actions,{protectedTimes}).actions};
+    return {version: "1.0", inverted: false, range: 100, actions:reduceActions(actions,{protectedTimes,unbounded}).actions};
 }
 
 // Small dependency-free ZIP writer (stored entries, UTF-8 filenames).

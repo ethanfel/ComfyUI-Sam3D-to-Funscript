@@ -16,7 +16,7 @@ from .folder_store import FolderStore, LOCK, editing_session, identity
 from .reference import atomic_json
 from .video import fingerprint
 from .civitai_review import CivitaiReview, STAGING
-from .civitai_metadata import CivitaiMetadata, from_api, public_fields
+from .civitai_metadata import CivitaiMetadata, from_api, public_fields, source_tags
 
 SITES = ('civitai.red', 'civitai.com', 'civitaired.com')
 SORTS = ('Most Reactions', 'Most Comments', 'Most Collected', 'Newest', 'Oldest')
@@ -154,6 +154,21 @@ class CivitaiLibrary:
         self.root=Path(root);self.folders=FolderStore(root)
         self.metadata=CivitaiMetadata(root)
 
+    def libraries(self):
+        """List registered video libraries without scanning clips or contacting Civitai."""
+        libraries=[];errors=[]
+        with LOCK:
+            for path in (self.root/'folders').glob('*.json'):
+                if not re.fullmatch(r'[a-f0-9]{32}',path.stem):continue
+                try:
+                    state=self.folders.read(path.stem)
+                    if state.get('kind')=='h3':continue
+                    libraries.append(dict(folder=state['folder'],root=state['root'],
+                                          recursive=state['recursive'],available=Path(state['root']).is_dir()))
+                except (ValueError,OSError,KeyError) as error:
+                    errors.append(dict(folder=path.stem,error=str(error)))
+        return dict(libraries=sorted(libraries,key=lambda row:row['root'].casefold()),errors=errors)
+
     def thumbnail(self, folder, clip):
         """Cache one small preview on demand without opening a processing session."""
         import av
@@ -217,13 +232,13 @@ class CivitaiLibrary:
             if not match:continue
             row=copy.deepcopy(entry);row['category']=entry['category_hint'] if entry.get('civitai_temporary') else '' if parent=='.' else parent
             row.update(public_fields(metadata.get(match.group(1))))
-            state=self.folders.plans.read(row['timeline']) if row['draft'] and not row['existing'] else None
+            state=self.folders.plans.read(row['timeline']) if row['draft'] and not row['existing'] and row['batch_result']!='ready' else None
             row['processed']=bool(row['existing'] or row['batch_result']=='ready' or state and state.get('project_path') and not state.get('editor_only'))
             index.setdefault(match.group(1),[]).append(row)
         with DOWNLOAD_LOCK:downloads={key[1]:dict(value) for key,value in DOWNLOADS.items() if key[0]==folder}
         return {'folder':folder,'root':listing['root'],'items':index,'categories':sorted(categories,key=str.casefold),
                 'ignored':settings['ignored'],'downloads':downloads,'token_configured':bool(self.token()),'recursive':listing['recursive'],
-                'queue':FolderQueue(self.root).read(folder),'video_galleries':True,
+                'queue':FolderQueue(self.root).read(folder),'video_galleries':True,'tag_browsing':True,'tag_search':True,'multi_tag_browsing':True,'card_categories':True,
                 'set_aside':self.folders.read(folder).get('civitai_set_aside',{}),
                 'metadata':dict(total=len(index),known=sum(bool(metadata.get(identifier,{}).get('fetched_at')) for identifier in index),job=self.metadata.status(folder))}
 
@@ -255,7 +270,14 @@ class CivitaiLibrary:
         if site not in SITES or sort not in SORTS or period not in PERIODS:raise ValueError('Choose a supported Civitai site, sort and period.')
         level=options.get('browsingLevel',ALL_RATINGS)
         if type(level) is not int or not 1<=level<=ALL_RATINGS:raise ValueError('Choose a supported Civitai content rating.')
-        query={'type':'video','limit':24,'sort':sort,'period':period,'browsingLevel':level}
+        query={'type':'video','limit':24,'sort':sort,'period':period,'browsingLevel':level,'withTags':'true'}
+        tags=options.get('tagIds',[])
+        if not isinstance(tags,list) or len(tags)>100:raise ValueError('Choose up to 100 Civitai tags.')
+        tags=[video_id(tag) for tag in tags]
+        # Older workspaces send tagId. Keep that filter when both forms appear.
+        if options.get('tagId') not in (None,''):tags.append(video_id(options['tagId']))
+        # Civitai's tags list matches ANY of these IDs in its search index.
+        if tags:query['tags']=','.join(dict.fromkeys(tags))
         for name in ('username','cursor','modelId','modelVersionId','imageId','postId'):
             value=options.get(name)
             if value not in (None,''):
@@ -274,7 +296,7 @@ class CivitaiLibrary:
         return {'id':identifier,'username':str(raw.get('username') or '')[:140], 'url':url,'poster':poster_url(url),
                 'page':f'https://{site}/images/{identifier}','width':raw.get('width'),'height':raw.get('height'),
                 'post_id':post_id,'created_at':str(raw.get('createdAt') or ''),'stats':{k:v for k,v in stats.items() if isinstance(v,(int,float))},
-                'metadata':from_api(raw,site)}
+                'tags':source_tags(raw['tags']) if isinstance(raw.get('tags'),list) else None,'metadata':from_api(raw,site)}
 
     def browse(self, folder, options):
         self.folders.read(folder);site,query=self.query(options)
@@ -283,12 +305,47 @@ class CivitaiLibrary:
         items=[record for raw in data['items'] if (record:=self.record(raw,site))]
         if query.get('postId') and any(item['post_id']!=query['postId'] for item in items):
             raise ValueError('Civitai returned videos outside the requested post. Retry the gallery.')
+        # `tags` filters Civitai's search index. `withTags` separately enriches
+        # display metadata and can return an empty/partial list. It is not a
+        # membership proof: rejecting on it can discard an entire Month page.
         self.metadata.save(items)
         # Do not re-sort results locally: Civitai defines ranking and cursor order.
         metadata=data.get('metadata') if isinstance(data.get('metadata'),dict) else {}
         cursor=metadata.get('nextCursor')
         if cursor is not None and (not isinstance(cursor,(str,int)) or len(str(cursor))>500):raise ValueError('Civitai returned an invalid page cursor.')
         return {'items':items,'next_cursor':cursor,'library':self.catalogue(folder)}
+
+    def tags(self, folder, options):
+        from .clip_tags import civitai_tag_data
+        self.folders.read(folder)
+        identifier=video_id(options.get('id'));site=options.get('site','civitai.red');force=options.get('force',False)
+        if site not in SITES or type(force) is not bool:raise ValueError('Choose a supported Civitai site and refresh mode.')
+        cached=self.metadata.read().get(identifier,{})
+        if not force and cached.get('tags_site')==site and isinstance(cached.get('tags'),list):
+            return dict(id=identifier,site=site,tags=cached['tags'])
+        tags=source_tags(civitai_tag_data(identifier,site,self.token()))
+        self.metadata.save_tags(identifier,site,tags)
+        return dict(id=identifier,site=site,tags=tags)
+
+    def search_tags(self, folder, options):
+        """Resolve names to Civitai media tag IDs without scanning the clip library."""
+        self.folders.read(folder)
+        site=options.get('site','civitai.red');query=options.get('query','');level=options.get('browsingLevel',ALL_RATINGS)
+        if site not in SITES:raise ValueError('Choose a supported Civitai site.')
+        if type(level) is not int or not 1<=level<=ALL_RATINGS:raise ValueError('Choose a supported Civitai content rating.')
+        if not isinstance(query,str) or not query.strip() or len(query)>120 or any(ord(c)<32 for c in query):
+            raise ValueError('Enter a tag name of up to 120 characters.')
+        query=query.strip().lower()
+        params={'query':query,'entityType':['Image'],'limit':20,'page':1,'nsfwLevel':level}
+        payload=fetch_json(f'https://{site}/api/trpc/tag.getAll?'+urlencode({'input':json.dumps({'json':params})}),self.token())
+        try:
+            data=payload['result']['data']
+            if isinstance(data,dict) and 'json' in data:data=data['json']
+            rows=data['items']
+            if not isinstance(rows,list):raise TypeError()
+        except (KeyError,TypeError) as error:
+            raise ValueError('Civitai did not return tag suggestions. Try the search again.') from error
+        return dict(query=query,site=site,tags=source_tags(rows)[:20])
 
     def gallery(self, folder, options):
         """Resolve old local downloads on demand; never guess a post or creator."""

@@ -62,7 +62,7 @@ def online_pass(model, images, query, indices, device, progress=None, interrupt=
     return result, valid
 
 
-def track_keyframes(info, config, checkpoint, destination, progress=None, interrupt=None):
+def track_keyframes(info, config, checkpoint, destination, progress=None, interrupt=None, minimum_points=3):
     import cv2
     import torch
     import comfy.model_management as management
@@ -73,7 +73,7 @@ def track_keyframes(info, config, checkpoint, destination, progress=None, interr
     from .reference import decode
 
     keys = reference_keys(config)
-    validate_keys(keys)
+    validate_keys(keys, minimum_points=minimum_points)
     mode = config.get("tracking_mode", "online")
     device = management.get_torch_device()
     management.free_memory(3 * 1024**3, device)
@@ -111,7 +111,7 @@ def track_keyframes(info, config, checkpoint, destination, progress=None, interr
             total, count = len(times), len(queries[0])
             if total < 2:
                 raise ValueError("Reference tracking needs at least two frames")
-            validate_keys(keys, total)
+            validate_keys(keys, total, minimum_points=minimum_points)
             images = np.memmap(spool, mode="r", dtype=np.uint8, shape=(total, height, width, 3))
             passes = np.full((len(keys), total, count, 2), np.nan, np.float32)
             visibility = np.zeros((len(keys), total, count), bool)

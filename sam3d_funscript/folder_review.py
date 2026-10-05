@@ -4,7 +4,7 @@ from pathlib import Path
 import importlib.util
 import math
 
-ANCHORS = ('mouth', 'pelvis', 'left_hand', 'right_hand')
+from .automatic import AUTO_ANCHORS as ANCHORS
 DEFAULT_PRESET = dict(preferred_anchor='auto', smoothing_ms=30, range_mode='adaptive', movement_range=.2,
                       sample_fps=0, batch_size=8, cut_sensitivity='normal')
 
@@ -18,7 +18,7 @@ def subfolder_name(value):
 def preset_settings(raw):
     if not isinstance(raw, dict) or set(raw)-set(DEFAULT_PRESET): raise ValueError('Invalid folder preset fields')
     result = {**DEFAULT_PRESET, **raw}
-    if result['preferred_anchor'] not in ('auto', *ANCHORS): raise ValueError('Choose an automatic anchor or one of the four candidates.')
+    if result['preferred_anchor'] not in ('auto', *ANCHORS): raise ValueError('Choose an automatic anchor or one of the tracking candidates.')
     if result['range_mode'] not in ('adaptive', 'fixed'): raise ValueError('Choose adaptive or fixed movement range.')
     if result['cut_sensitivity'] not in ('low', 'normal', 'high'): raise ValueError('Invalid cut sensitivity')
     for key, low, high in [('smoothing_ms', 0, 2000), ('movement_range', .001, 10), ('sample_fps', 0, 120), ('batch_size', 1, 128)]:
@@ -82,6 +82,9 @@ def review_issues(project, state=None):
         track=next((t['id'] for t in timeline.get('tracks',[]) if t['source']==source['id'] and t['axis']=='L0'),None)
         start=region.get('start_ms',data.get('times_ms',[0])[0]);end=region.get('end_ms',data.get('times_ms',[duration])[-1])
         for reason in metadata.get('automatic_candidate',{}).get('review',[]):add(reason,start,end,track)
+        for gap in metadata.get('image_motion',{}).get('inferred_ranges',[]):
+            kind='local' if gap.get('model')=='short_motion' else 'repeating'
+            add(f'Estimated {kind} motion — check hidden interval',max(start,gap['start_ms']),min(end,gap['end_ms']),track)
         if data.get('metrics',{}).get('L0',{}).get('clipped_fraction',0)>.05:add('More than 5% of movement is clipped',start,end,track)
         times=data.get('times_ms',[]);valid=data.get('valid',[]);missing=None
         for i,(at,good) in enumerate(zip(times,valid)):

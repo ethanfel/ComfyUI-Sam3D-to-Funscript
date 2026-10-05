@@ -128,6 +128,8 @@ def split_editor(project, groups, plan):
             item.update(id=track['id'] if index == 0 else f"{track['id']}~{digest(region)[:12]}", source=child['id'],
                         name=track['name'] if index == 0 and track.get('custom_name') else child['label'],
                         script=clip_script(track['script'], start, end))
+            if 'curve_actions' in track:
+                item['curve_actions'] = clip_script({'actions': track['curve_actions']}, start, end)['actions']
             if 'window' in item:
                 item['window'] = [start, end]
             tracks.append(item)
@@ -195,6 +197,8 @@ def retain_splits(store, state, previous, was_current=False):
         if not entry or configuration(entry.get('region', {})) != configuration(old_regions[parent]):
             continue
         references = sorted((r for r in previous['stabilization'] if r['enabled'] and r['start_ms'] < old_regions[parent]['end_ms'] and r['end_ms'] > old_regions[parent]['start_ms']), key=lambda r: r['id'])
+        if old_regions[parent].get('method') == 'image_motion':
+            references = []
         if [configuration(r) for r in entry.get('stabilization_regions', [])] != [configuration(r) for r in references]:
             continue
         paths = [entry.get('project_path'), *entry.get('additional_project_paths', [])]

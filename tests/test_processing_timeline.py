@@ -186,6 +186,24 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(len(report['regions'][0]['candidates']),8)
         self.assertEqual(self.extract.call_count,1,'Changing the preferred anchor reuses the extracted poses')
 
+    def test_chest_candidate_reuses_poses_and_honors_preset(self):
+        from sam3d_funscript.folder_review import apply_preset
+        plan=normalize_plan({'tracking':[region(anchor='pelvis',additional_anchors=['mouth','left_hand','right_hand'],
+            rois=[[0,0,1,1],[0,0,1,1]],candidate_people=[0,1],
+            automatic={'version':1,'suggest':True,'people':[{'coverage':1},{'coverage':1}],'review':[]})]},self.info)
+        self.run_plan(plan)
+        plan['tracking'][0]['additional_anchors'].append('chest')
+        plan=apply_preset(plan,{'preferred_anchor':'chest'})
+        project,report=self.run_plan(plan)
+        self.assertEqual(self.extract.call_count,1,'The extra anchor must not repeat SAM3D inference')
+        sources=project['timeline']['sources']
+        self.assertEqual(len(sources),10)
+        self.assertEqual(sum(s['data']['config']['target_anchor']=='chest' for s in sources),2)
+        primary=[s for s in sources if s['data']['metadata']['processing_anchor']['primary']]
+        self.assertEqual(len(primary),1);self.assertEqual(primary[0]['data']['config']['target_anchor'],'chest')
+        for candidate in report['regions'][0]['candidates']:
+            self.assertIn('curve_features',candidate);self.assertIn('score_version',candidate)
+
     def test_automatic_short_or_failed_candidates_do_not_block_later_scenes(self):
         automatic = {'version':1,'suggest':True,'people':[],'review':[]}
         plan = {'tracking':[region('short',0,1000,automatic=automatic), region('good',1000,4000,automatic=automatic)]}

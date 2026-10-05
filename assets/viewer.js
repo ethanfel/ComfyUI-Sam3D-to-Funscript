@@ -1,8 +1,8 @@
-import {AXES, SUFFIX, evaluate, rebuildAxis, roundEven, makeZip, validateReference, referenceAgreement, motionForAxis, autoFitAxis, fitComponentAxis, bodyFrame, invertAxis, axisValue, reduceActions} from "./curve.mjs";
+import {AXES, SUFFIX, evaluate, rebuildAxis, roundEven, makeZip, validateReference, referenceAgreement, motionForAxis, autoFitAxis, fitComponentAxis, bodyFrame, invertAxis, axisValue, reduceActions, clampActions} from "./curve.mjs";
 import {initializeTimeline, trackLabel, processingTrackState, latestTrack, recreatedTrackChoices, missingLatestSources, defaultTrackSource, restoreLatestTracks, visibleTrackRanges, sourceChoices, sourceProject, newTrack, assignTrack, trackProject, editProject, mainPoseProject, timelineState, restoreTimeline, trackCoverage, boundedSelection, sceneCutTimes, fitSelectionTrack, copyTrackToMain, trackCopyAxes, selectionTrack, selectionProblem, reductionBoundaries, motionSections, sectionAt} from "./timeline.mjs";
 import {timelineView, zoomView, panView, followView, sliderSpan, spanSlider, formatTime, rulerTicks, visibleRange, displayIndices} from "./viewport.mjs";
 import {cutIndex, neighboringCut, cutSideRange} from "./cut-markers.mjs";
-import {smoothActions} from "./curve-edit.mjs";
+import {smoothActions, normalizeStrokes} from "./curve-edit.mjs";
 import {PATTERNS, RHYTHM_PATTERNS, rhythmValue, generatePattern, continuePattern, rememberPattern, patternRemovalProblem, removePattern} from "./patterns.mjs";
 import {editorSession, sameVideoSource} from "./editor-session.mjs";
 import {DEVICE_INFO, buildDeviceWireframe, projectWireframe, drawDeviceWireframe} from "./device-previews/device-wireframes.mjs";
@@ -25,10 +25,27 @@ const localVideoFiles={stabilized:null,original:null};
 let comparisonRevision=0, comparisonCache=null;
 let deviceOutputCache=null;
 let patternDraft=null, patternTimer=null;
-let reductionDraft=null;
+let reductionDraft=null, normalizationDraft=null;
 let sceneCuts=[],cutLoading=false,selectedCut=null;
 let view = timelineView(1), scrollPosition = 0;
 const curveLayers = new WeakMap();
+const curveScales = new WeakMap(), sourceExtents = new WeakMap();
+function sourceExtent(actions) {
+    let saved=sourceExtents.get(actions);
+    if(saved?.revision!==comparisonRevision){
+        let low=0,high=100;for(const p of actions){low=Math.min(low,p.pos);high=Math.max(high,p.pos);}
+        saved={revision:comparisonRevision,range:[low,high]};sourceExtents.set(actions,saved);
+    }
+    return saved.range;
+}
+function sourceScale(ranges) {
+    let low=0,high=100;for(const range of ranges){low=Math.min(low,range[0]);high=Math.max(high,range[1]);}
+    const step=Math.max(25,Math.ceil((high-low)/100)*25);
+    return [Math.floor(low/step)*step,Math.ceil(high/step)*step];
+}
+function curveTicks([low,high]) {
+    return [...new Set([0,100,...Array.from({length:5},(_,i)=>low+i*(high-low)/4)])].sort((a,b)=>a-b);
+}
 let sectionPreferences=[],sectionBlocks=[],sectionRanges=[],audioSourceSections=[];
 let folderComparison=null,folderIssues=[];
 const sectionSurfaces=new Map();
@@ -401,7 +418,7 @@ video.addEventListener('play',()=>{if(loopFrame===null)loopFrame=requestAnimatio
 video.addEventListener('pause',()=>{if(loopFrame!==null)cancelAnimationFrame(loopFrame);loopFrame=null;if(!video.ended)playingSelection=false;});
 video.addEventListener('ended',()=>enforcePlaybackRange(video.currentTime,true));
 fullscreenLabel();
-function dirty(authored=true) { if(authored&&!locked()){const {track}=selected();(track||project.timeline.main[$("axis").value]).edited=true;} project.manual_edits = true; session?.changed(); ++comparisonRevision; delete project.reference_comparison; status("Unsaved edits · download the project to keep them"); }
+function dirty(authored=true) { if(authored&&!locked()){const {track}=selected();if(track?.curve_actions)track.script={...track.script,actions:clampActions(track.curve_actions)};(track||project.timeline.main[$("axis").value]).edited=true;} project.manual_edits = true; session?.changed(); ++comparisonRevision; delete project.reference_comparison; status("Unsaved edits · download the project to keep them"); }
 function videoAudioSource(){
     if(!project)return null;
     // Reference renders omit audio; their original source has the soundtrack.
@@ -431,7 +448,7 @@ const beats=audioLane({$,context:()=>({project,audio:project?.audio_patterns,rev
     readVideoAudio,rulerTicks,formatTime,preferencesChanged:()=>{if(project)session?.changed();},
     change:audio=>{record();project.audio_patterns=audio;dirty(false);render();},
     selectRange:(start,end)=>{
-        discardPattern();discardReduction();closeSceneCut();project.timeline.active='main';project.timeline.selection_lane='audio';delete project.timeline.selection_track;
+        discardPattern();discardReduction();discardNormalization();closeSceneCut();project.timeline.active='main';project.timeline.selection_lane='audio';delete project.timeline.selection_track;
         project.timeline.selection=boundedSelection(project,start,end,'main');controls();render();
     },seek,render,wheel:timelineWheel,
     copyToMain:sections=>{
@@ -448,7 +465,7 @@ const beats=audioLane({$,context:()=>({project,audio:project?.audio_patterns,rev
         }
         record();main.patterns=patterns;
         project.scripts[axis]={...project.scripts[axis],actions:result};main.edited=true;main.assembled=true;delete project.metrics?.[axis];
-        project.timeline.active='main';discardPattern();discardReduction();dirty(false);controls();render();
+        project.timeline.active='main';discardPattern();discardReduction();discardNormalization();dirty(false);controls();render();
     }});
 function videoChoices(){
     $("videoVariantLabel").hidden=!videoMapping;$("videoVariant").value=videoVariant;
@@ -480,7 +497,7 @@ function install(data, keepPlayback=false, output=null) {
     if (data.schema !== "sam3d-funscript/1" || !data.scripts || !data.times_ms?.length) throw new Error("Unsupported project file");
     document.body.classList.remove("waiting-for-workflow");$("workflowWaiting").hidden=true;$("save").disabled=false;
     keepPlayback=!!(keepPlayback&&sameVideoSource(project?.metadata?.source,data.metadata.source));
-    dragging=null;discardPattern();discardReduction();
+    dragging=null;discardPattern();discardReduction();discardNormalization();
     if(!keepPlayback){video.pause();video.onloadedmetadata=null;video.removeAttribute("src");video.load();++mediaRevision;mediaLoading=false;
     for(const key of Object.keys(localVideos)){if(localVideos[key])URL.revokeObjectURL(localVideos[key]);localVideos[key]=null;localVideoFiles[key]=null;}
     videoURL=null;videoVariant="stabilized";videoMapping=null;}
@@ -550,7 +567,9 @@ async function refreshSceneCuts() {
     }catch{/* Keep the saved markers available while ComfyUI is disconnected. */}
     finally{cutLoading=false;}
 }
-setInterval(()=>{if(!document.hidden&&window.frameElement?.dataset.prefetch!=='true')refreshSceneCuts();},4000);
+const editorVisible=()=>!document.hidden&&(window.parent.s3fFolderEditorVisible?.(window)??(!window.frameElement||!!window.frameElement.getClientRects().length));
+setInterval(()=>{if(editorVisible()&&window.frameElement?.dataset.prefetch!=='true')refreshSceneCuts();},4000);
+window.addEventListener('s3f-editor-visible',refreshSceneCuts);
 window.addEventListener("focus",refreshSceneCuts);
 $("showSceneCuts").onchange=()=>{if(project){session?.changed();render();}};
 $("collapseMain").onclick=()=>{if(project){collapseLane($("mainLane"),!$("mainLane").classList.contains("collapsed"));session?.changed();render();}};
@@ -634,15 +653,21 @@ document.addEventListener('pointerdown',event=>{
 });
 function selected() { return editProject(project,$("axis").value); }
 function commitSelected(data,axis,track) {
-    if(track){track.settings=data.config.axis_settings[axis];track.script=data.scripts[axis];track.metrics=data.metrics?.[axis];}
+    if(track){track.settings=data.config.axis_settings[axis];track.curve_actions=data.scripts[axis].actions;track.script={...data.scripts[axis],actions:clampActions(track.curve_actions)};track.metrics=data.metrics?.[axis];}
 }
 function locked(id=project.timeline.active) {return !!(id==="main"?project.timeline.main[$("axis").value]:project.timeline.tracks.find(t=>t.id===id))?.locked;}
 function assembled() {return project.timeline.active==="main"&&project.timeline.main[$("axis").value].assembled;}
 function controls() {
     const {data,axis,track}=selected(), s=data.config.axis_settings[axis];
     const manual=!!data.metadata.manual_only;
+    const imageMotion=!!data.metadata.image_motion;
     for(const id of ['component','calibration','range','center'])$(id).parentElement.hidden=manual;
     for(const id of ['rebuild','autoFit','fitSelection'])$(id).hidden=manual;
+    if(imageMotion){$('autoFit').hidden=true;$('fitSelection').hidden=true;$('calibration').parentElement.hidden=true;}
+    for(const option of $('component').options){
+        option.disabled=imageMotion&&option.value!=='0';
+        option.textContent=imageMotion?(option.value==='0'?'Image measurement':'Unmeasured'):({'0':'Up','1':'Forward','2':'Left / right',auto:'Auto · 3D direction'}[option.value]);
+    }
     const missing=missingLatestSources(project),addSource=defaultTrackSource(project,track);
     $('addTrack').disabled=!addSource;
     $('addTrack').title=addSource?'Add '+sourceChoices(project).find(s=>s.id===addSource)?.label:'No saved detection is available.';
@@ -650,7 +675,7 @@ function controls() {
     $('restoreLatest').textContent=`Restore latest detections (${missing.length})`;
     if(track)project.timeline.selection_track=track.id;
     $("component").value=s.component; $("range").value=s.range; $("center").value=s.center; $("invert").checked=s.invert;
-    $("unit").textContent=axis.startsWith("R")?"degrees":"metres";
+    $("unit").textContent=imageMotion?({rotation:'turns',scale:'log size ratio'}[data.metadata.image_motion.signal]||'image fraction'):axis.startsWith("R")?"degrees":"metres";
     $("calibration").value=s.calibration??"clip";
     for(const id of ["component","calibration","range","center","rebuild","autoFit"])$(id).disabled=assembled()||locked();
     calibrationControls();
@@ -716,7 +741,7 @@ function selectionControls() {
     const scope=selectedCurve.track?trackCoverage(project,selectedCurve.track):[0,roundEven(project.metadata.duration_ms)];
     $("smoothSelection").disabled=locked()||range[1]<=range[0]||range[0]<scope[0]||range[1]>scope[1];
     $("smoothTarget").textContent=`${trackName(selectedCurve.track)||"Main"} · ${selectedCurve.axis}${locked()?" · locked":" · selected range only"}`;
-    patternControls();reductionControls();
+    patternControls();reductionControls();normalizationControls();
     const tracks=new Map(project.timeline.tracks.map(t=>[t.id,t]));
     for(const row of $("tracks").children){
         row.classList.toggle("copy-source",row.dataset.track===track?.id);
@@ -852,9 +877,11 @@ function drawSections() {
     if($('sectionLane').hidden)return;
     const canvas=$('sectionCurve'),collapsed=$('sectionLane').classList.contains('collapsed');
     const [ctx,w,h]=resize(canvas,collapsed?[$('sectionLabels').clientWidth,190]:undefined),dpr=devicePixelRatio||1;
-    const x=t=>42+(t-bounds[0])/(bounds[1]-bounds[0])*(w-54),y=p=>h-25-p/100*(h-40);
     const visible=sectionBlocks.filter(b=>b.end>bounds[0]&&b.start<bounds[1]);
     const tracks=new Map(project.timeline.tracks.map(t=>[t.id,t]));
+    const scale=sourceScale(visible.map(b=>{const t=tracks.get(b.id);return sourceExtent(t.curve_actions??t.script.actions);}));
+    curveScales.set(canvas,scale);
+    const x=t=>42+(t-bounds[0])/(bounds[1]-bounds[0])*(w-54),y=p=>h-25-(p-scale[0])/(scale[1]-scale[0])*(h-40);
     const labelKey=JSON.stringify([bounds,w,visible,project.timeline.active,visible.map(b=>[trackDescription(tracks.get(b.id)),tracks.get(b.id).axis,tracks.get(b.id).locked])]);
     if(labelKey!==sectionLabelKey){
         sectionLabelKey=labelKey;$('sectionLabels').replaceChildren();
@@ -876,7 +903,7 @@ function drawSections() {
         const track=tracks.get(block.id);let surface=sectionSurfaces.get(track.id);
         if(!surface){surface=document.createElement('canvas');surface.dataset.track=track.id;sectionSurfaces.set(track.id,surface);}
         if(!painted.has(track.id)){
-            drawCurve(surface,trackProject(project,track),track.axis,false,track.id===project.timeline.active,trackCoverage(project,track),[w,h]);
+            drawCurve(surface,trackProject(project,track),track.axis,false,track.id===project.timeline.active,trackCoverage(project,track),[w,h],scale);
             painted.add(track.id);
         }
         const left=Math.max(42,x(block.start)),right=Math.min(w-12,x(block.end));
@@ -887,7 +914,7 @@ function drawSections() {
     }
     // One shared ruler and cut guide, including unprocessed gaps.
     ctx.font='11px system-ui';ctx.fillStyle='#8197ab';
-    for(const p of [0,25,50,75,100])ctx.fillText(p,9,y(p)+4);
+    for(const p of curveTicks(scale))ctx.fillText(p,9,y(p)+4);
     for(const tick of rulerTicks(...bounds,w-54,project.metadata.duration_ms)){
         ctx.fillText(tick.label,Math.max(42,Math.min(w-12-ctx.measureText(tick.label).width,x(tick.time)-ctx.measureText(tick.label).width/2)),h-6);
     }
@@ -950,6 +977,8 @@ function project3(point,w,h,scale=1) {
 }
 function drawSkeleton(index, project, axis) {
     const [ctx,w,h]=resize($("skeleton"));
+    $('posePanel').querySelector('small').textContent=project.metadata.image_motion?'2D image measurement':'estimated metres · camera basis';
+    if(project.metadata.image_motion){ctx.fillStyle='#afc4d1';ctx.font='14px system-ui';ctx.fillText('Image motion · no 3D pose estimated',16,32);return;}
     const people=project.points?.[index]||[], target=people[project.config.target_person];
     if(!target||!finitePoint(target[9])||!finitePoint(target[10]))return;
     const center=target[9].map((v,i)=>(v+target[10][i])/2);
@@ -1000,20 +1029,21 @@ function drawRobot() {
     $("deviceReach").hidden=frame.reachable!==false;
     $("deviceReach").textContent=frame.reachable===false?"Outside schematic linkage reach · dashed coral rods":"";
 }
-function drawCurve(canvas, data, axis, isMain, active, window, size) {
+function drawCurve(canvas, data, axis, isMain, active, window, size, sharedScale) {
     const [ctx,w,h]=resize(canvas,size),composed=isMain&&project.timeline.main[axis].assembled;
-    const x=t=>42+(t-bounds[0])/(bounds[1]-bounds[0])*(w-54),y=p=>h-25-p/100*(h-40);
     const actions=data.scripts[axis].actions,s=data.config.axis_settings[axis],color=isMain?"#75e2ba":"#78baf7";
+    const scale=sharedScale??(isMain?[0,100]:sourceScale([sourceExtent(actions)]));curveScales.set(canvas,scale);
+    const x=t=>42+(t-bounds[0])/(bounds[1]-bounds[0])*(w-54),y=p=>h-25-(p-scale[0])/(scale[1]-scale[0])*(h-40);
     const output=isMain&&axis==="L0"&&project.device_output?.show_curve!==false?deviceOutputResult()?.script:null;
     if(isMain)$("mainOutputBadge").hidden=!output;
-    const key=JSON.stringify([w,h,devicePixelRatio,bounds,axis,comparisonRevision,composed,s,window,!!output]);
+    const key=JSON.stringify([w,h,devicePixelRatio,bounds,axis,comparisonRevision,composed,s,window,!!output,scale]);
     let layer=curveLayers.get(canvas);
     if(!layer||layer.key!==key||layer.data!==data||layer.actions!==actions){
         const surface=layer?.surface||document.createElement("canvas");surface.width=canvas.width;surface.height=canvas.height;
         const paint=surface.getContext("2d");paint.setTransform(devicePixelRatio||1,0,0,devicePixelRatio||1,0,0);
         const source=composed?{raw:[],processed:[],spans:[]}:motionForAxis(data,axis);
         paint.font="11px system-ui";paint.fillStyle="#8197ab";
-        for(const p of [0,25,50,75,100]){line(paint,[42,y(p)],[w-12,y(p)],"#2a3c4c",1);paint.fillText(p,9,y(p)+4);}
+        for(const p of curveTicks(scale)){line(paint,[42,y(p)],[w-12,y(p)],p===0||p===100?"#65777f":"#2a3c4c",1);paint.fillText(p,9,y(p)+4);}
         for(const tick of rulerTicks(...bounds,w-54,project.metadata.duration_ms)){
             line(paint,[x(tick.time),10],[x(tick.time),h-25],"#263744",1);
             paint.fillText(tick.label,Math.max(42,Math.min(w-12-paint.measureText(tick.label).width,x(tick.time)-paint.measureText(tick.label).width/2)),h-6);
@@ -1024,7 +1054,7 @@ function drawCurve(canvas, data, axis, isMain, active, window, size) {
             paint.strokeStyle=strokeColor;paint.lineWidth=width;paint.beginPath();let pen=false;
             for(const i of indices){
                 if(i===null||!Number.isFinite(valueAt(i))){pen=false;continue;}
-                const px=x(timeAt(i)),py=y(Math.max(0,Math.min(100,valueAt(i))));
+                const px=x(timeAt(i)),py=y(valueAt(i));
                 if(breakAt(i))pen=false;
                 if(pen)paint.lineTo(px,py);else paint.moveTo(px,py);pen=true;
             }paint.stroke();
@@ -1043,6 +1073,10 @@ function drawCurve(canvas, data, axis, isMain, active, window, size) {
             stroke(source[field].length,timeAt,i=>data.valid[i]?axisValue(source,s,i,field):null,strokeColor,1,breakAt);
         }
         stroke(actions.length,i=>actions[i].at,i=>actions[i].pos,color,2);
+        if(!isMain&&(scale[0]<0||scale[1]>100)) {
+            const playback=clampActions(actions);paint.setLineDash([4,4]);
+            stroke(playback.length,i=>playback[i].at,i=>playback[i].pos,'#e5eaf0',1.5);paint.setLineDash([]);
+        }
         const compared=isMain?folderComparison?.scripts?.[axis]?.actions:null;
         if(compared)stroke(compared.length,i=>compared[i].at,i=>compared[i].pos,'#f2a6d5',2);
         if(output)stroke(output.actions.length,i=>output.actions[i].at,i=>output.actions[i].pos,"#ffc07d",2);
@@ -1094,8 +1128,9 @@ function drawCurve(canvas, data, axis, isMain, active, window, size) {
         for(const i of indices){if(i===null){pen=false;continue;}const p=points[i];if(pen)ctx.lineTo(x(p.at),y(p.pos));else ctx.moveTo(x(p.at),y(p.pos));pen=true;}
         ctx.stroke();ctx.setLineDash([]);
     }
-    if(reductionDraft && reductionDraft.key===reductionKey() && (canvas.dataset.track||"main")===project.timeline.active){
-        const points=reductionDraft.inside;
+    const goldDraft=normalizationDraft||reductionDraft;
+    if(goldDraft && (canvas.dataset.track||"main")===project.timeline.active && goldDraft.key===(normalizationDraft?normalizationKey():reductionKey())){
+        const points=goldDraft.inside;
         const indices=displayIndices(points.length,i=>points[i].at,i=>points[i].pos,...bounds,w-54);
         ctx.strokeStyle=ctx.fillStyle="#ffd08a";ctx.lineWidth=2.5;ctx.setLineDash([5,3]);ctx.beginPath();let pen=false;
         for(const i of indices){if(i===null){pen=false;continue;}const p=points[i];if(pen)ctx.lineTo(x(p.at),y(p.pos));else ctx.moveTo(x(p.at),y(p.pos));pen=true;}
@@ -1112,7 +1147,9 @@ function drawCurve(canvas, data, axis, isMain, active, window, size) {
     line(ctx,[x(currentMs),10],[x(currentMs),h-25],"#f0f5fa",1);ctx.restore();
     if(isMain)$("referenceMetrics").textContent=layer.referenceLabel;
     if(!active)return;
-    $("metrics").textContent=`${actions.length} actions · ${evaluate(actions,currentMs).toFixed(1)} / 100 · ${composed?"assembled main":`${layer.clipped.toFixed(1)}% source clipping`}`;
+    const overflow=!isMain&&(scale[0]<0||scale[1]>100);
+    $('sourceOverflowHint').hidden=!overflow;
+    $("metrics").textContent=`${actions.length} actions · ${evaluate(actions,currentMs).toFixed(1)} · ${composed?"assembled main":overflow?'source detail retained · output limited to 0–100':`${layer.clipped.toFixed(1)}% beyond output limits`}`;
     $("directionInfo").hidden=composed||s.component!=="auto";
     const index=sampleIndex(data),direction=layer.source.spans.find(span=>index>=span.start&&index<span.end);
     const vector=layer.source.directions?.[index]??direction?.direction;
@@ -1123,7 +1160,7 @@ function render() {
     videoControls();
     if(!project)return;
     playbackControls();
-    patternControls();reductionControls();
+    patternControls();reductionControls();normalizationControls();
     $("time").textContent=project.metadata.duration_ms>=60000?formatTime(currentMs,3,project.metadata.duration_ms>=3600000):(currentMs/1000).toFixed(3)+" s";
     $("time").dataset.ms=String(currentMs);
     const selectedContext=selected(), outputAxis=$("axis").value;
@@ -1192,14 +1229,14 @@ $("invert").addEventListener("change",()=>{
     dirty();render();
 });
 function regenerate(data,axis,track) {
-    data.scripts[axis]=rebuildAxis(data,axis);
+    data.scripts[axis]=rebuildAxis(data,axis,{unbounded:!!track});
     delete (track||project.timeline.main[axis]).patterns;
     const source=motionForAxis(data,axis),s=data.config.axis_settings[axis];
     const mapped=source.processed.map((v,i)=>axisValue(source,s,i)).filter(Number.isFinite);
     const raw=source.raw.filter(Number.isFinite);
     data.metrics??={};data.metrics[axis]={actions:data.scripts[axis].actions.length,
         clipped_fraction:mapped.filter(v=>v<0||v>100).length/mapped.length,
-        raw_span:raw.reduce((m,v)=>Math.max(m,v),-Infinity)-raw.reduce((m,v)=>Math.min(m,v),Infinity),units:axis.startsWith("R")?"deg":"m"};
+        raw_span:raw.reduce((m,v)=>Math.max(m,v),-Infinity)-raw.reduce((m,v)=>Math.min(m,v),Infinity),units:data.metadata.image_motion?'image fraction':axis.startsWith("R")?"deg":"m"};
     if(s.component==="auto")data.metrics[axis].auto_direction=source.spans;
     if(source.ranges){const ranges=source.ranges.filter(Number.isFinite);data.metrics[axis].auto_calibration={mode:"adaptive",anchor:data.config.target_anchor,window_ms:3000,step_ms:500,range_min:ranges.reduce((m,v)=>Math.min(m,v),Infinity),range_max:ranges.reduce((m,v)=>Math.max(m,v),-Infinity)};}
     commitSelected(data,axis,track);
@@ -1235,11 +1272,15 @@ $("fitSelection").addEventListener("click",()=>{
     }catch(error){status(error.message);}
 });
 $("undo").addEventListener("click",()=>{if(!history.length)return;const old=JSON.parse(history.pop());project.scripts=old.scripts;project.config=old.config;project.references=old.references;project.metrics=old.metrics;project.device_output=old.device_output;project.audio_patterns=old.audio_patterns;restoreTimeline(project,old.timeline);$("undo").disabled=!history.length;buildTracks();selectionControls();controls();deviceOutputControls();dirty(false);render();});
-function pointer(event,canvas){const rect=canvas.getBoundingClientRect();return {at:roundEven(Math.max(0,Math.min(project.metadata.duration_ms,bounds[0]+(event.clientX-rect.left-42)/(rect.width-54)*(bounds[1]-bounds[0])))),pos:roundEven(Math.max(0,Math.min(100,(rect.height-25-(event.clientY-rect.top))/(rect.height-40)*100)))};}
+function pointer(event,canvas){
+    const rect=canvas.getBoundingClientRect(),[low,high]=curveScales.get(canvas)??[0,100];
+    return {at:roundEven(Math.max(0,Math.min(project.metadata.duration_ms,bounds[0]+(event.clientX-rect.left-42)/(rect.width-54)*(bounds[1]-bounds[0])))),
+        pos:roundEven(Math.max(low,Math.min(high,low+(rect.height-25-(event.clientY-rect.top))/(rect.height-40)*(high-low))))};
+}
 function nearest(event,canvas,actions){
     const a=pointer(event,canvas),rect=canvas.getBoundingClientRect(),[first,stop]=visibleRange(actions.length,i=>actions[i].at,...bounds);
     if(stop-first>(rect.width-54)/4)return -1;
-    for(let i=first;i<stop;i++){const p=actions[i];if(Math.hypot((p.at-a.at)/(bounds[1]-bounds[0])*(rect.width-54),(p.pos-a.pos)/100*(rect.height-40))<9)return i;}return -1;
+    for(let i=first;i<stop;i++){const p=actions[i];if(Math.hypot((p.at-a.at)/(bounds[1]-bounds[0])*(rect.width-54),(p.pos-a.pos)/((curveScales.get(canvas)??[0,100])[1]-(curveScales.get(canvas)??[0,100])[0])*(rect.height-40))<9)return i;}return -1;
 }
 function seek(time){currentMs=time;if(video.readyState&&!mediaLoading)video.currentTime=previewMediaTime(time,videoVariant,videoMapping,project.metadata.source_origin_ms||0);render();}
 window.s3fFolderSelectRange=(start,end,{play=false,track=null}={})=>{
@@ -1272,7 +1313,7 @@ function bindCurve(canvas,target){
     let id=typeof target==='function'?null:target;
     const resolve=event=>{if(typeof target==='function')id=target(pointer(event,canvas).at);return id;};
     canvas.addEventListener("wheel",event=>timelineWheel(event,canvas),{passive:false});
-    const actions=()=>id==="main"?project.scripts[$("axis").value].actions:project.timeline.tracks.find(t=>t.id===id).script.actions;
+    const actions=()=>id==="main"?project.scripts[$("axis").value].actions:(project.timeline.tracks.find(t=>t.id===id).curve_actions??project.timeline.tracks.find(t=>t.id===id).script.actions);
     canvas.addEventListener("pointerdown",event=>{
         if(!project||event.button!==0)return;
         const near=sceneCutAtPointer(event,canvas);
@@ -1317,12 +1358,68 @@ $("smoothSelection").onclick=()=>{
     if(!project||locked()||$("smoothSelection").disabled)return;
     try{
         const {data,axis,track}=selected(),[start,end]=project.timeline.selection;
-        const actions=smoothActions(data.scripts[axis].actions,start,end,$("smoothMs").valueAsNumber,reductionBoundaries(project,track,axis,sceneCuts));
+        const actions=smoothActions(data.scripts[axis].actions,start,end,$("smoothMs").valueAsNumber,reductionBoundaries(project,track,axis,sceneCuts),{unbounded:!!track});
         record();data.scripts[axis]={...data.scripts[axis],actions};delete data.metrics?.[axis];
         commitSelected(data,axis,track);dirty();controls();render();
         status(`Smoothed ${trackName(track)||"Main"} · ${axis} over ${(start/1000).toFixed(3)}–${(end/1000).toFixed(3)} s · ${$("smoothMs").value} ms. Undo restores this curve.`);
     }catch(error){status(error.message);}
 };
+function normalizationOptions() {
+    const {data,axis,track}=selected(),list=data.scripts[axis].actions;
+    const coverage=track?trackCoverage(project,track):[list[0].at,list.at(-1).at];
+    const [start,end]=$('normalizationScope').value==='whole'?coverage:project.timeline.selection;
+    return {start,end,mode:$('normalizationMode').value,low:$('normalizationLow').valueAsNumber,high:$('normalizationHigh').valueAsNumber,
+        strength:$('normalizationStrength').valueAsNumber/100,minSwing:$('normalizationMinSwing').valueAsNumber};
+}
+function normalizationKey() {
+    return project?JSON.stringify([comparisonRevision,project.timeline.active,selected().axis,normalizationOptions(),sceneCuts]):null;
+}
+function discardNormalization(message='') {
+    normalizationDraft=null;$('applyNormalization').disabled=true;$('cancelNormalization').disabled=true;
+    if(message)$('normalizationStatus').textContent=message;
+}
+function normalizationControls() {
+    if(!project)return;
+    const {data,axis,track}=selected(),options=normalizationOptions(),scope=track?trackCoverage(project,track):[0,roundEven(project.metadata.duration_ms)];
+    const valid=options.end>options.start&&options.start>=scope[0]&&options.end<=scope[1];
+    if(normalizationDraft&&normalizationDraft.key!==normalizationKey())discardNormalization('Curve, range or settings changed. Preview again before applying.');
+    const drift=options.mode==='drift';
+    $('normalizationLow').parentElement.hidden=$('normalizationHigh').parentElement.hidden=drift;
+    $('normalizationHint').textContent=drift?'Recenter repeated motion around 50 using its surrounding peaks and troughs. Keeps larger and smaller strokes, timing and holds. Range edges stay connected.':
+        'Level peaks and troughs into a common range while keeping stroke timing and shape. Preview first; the range edges stay connected.';
+    $('previewNormalization').textContent=drift?'Preview drift removal':'Preview normalization';
+    $('applyNormalization').textContent=drift?'Apply drift removal':'Apply normalization';
+    $('previewNormalization').disabled=locked()||!valid||data.scripts[axis].actions.length<4;
+    $('applyNormalization').disabled=locked()||!normalizationDraft?.changed;
+    $('cancelNormalization').disabled=!normalizationDraft;
+    $('normalizationTarget').textContent=`${trackName(track)||'Main'} · ${axis}${locked()?' · locked':valid?' · '+($('normalizationScope').value==='whole'?'whole curve':'selected range'):' · select a range within this track'}`;
+}
+$('previewNormalization').onclick=()=>{
+    if(!project)return;normalizationControls();if($('previewNormalization').disabled)return;
+    discardPattern();discardReduction();discardNormalization();
+    try {
+        const {data,axis,track}=selected(),options=normalizationOptions();
+        const result=normalizeStrokes(data.scripts[axis].actions,{...options,unbounded:!!track,protectedTimes:reductionBoundaries(project,track,axis,sceneCuts)});
+        normalizationDraft={...result,inside:result.actions.filter(p=>p.at>=result.start&&p.at<=result.end),key:normalizationKey()};
+        const effect=options.mode==='drift'?'drift removed around 50 · stroke size variations retained':`${options.low}–${options.high}`;
+        $('normalizationStatus').textContent=result.changed?`Gold preview · ${effect} at ${Math.round(options.strength*100)}% strength. Apply changes this curve only; Undo restores it.`:
+            result.strokes?'No change with these settings.':options.mode==='drift'?'Need more repeating motion to estimate drift. Select a longer range or lower Minimum stroke.':'No repeating strokes found. Select a longer range or lower Minimum stroke.';
+        normalizationControls();render();
+    }catch(error){$('normalizationStatus').textContent=error.message;render();}
+};
+$('cancelNormalization').onclick=()=>{discardNormalization('Preview discarded. The curve is unchanged.');render();};
+$('applyNormalization').onclick=()=>{
+    if(!project)return;normalizationControls();if($('applyNormalization').disabled)return;
+    const {data,axis,track}=selected(),draft=normalizationDraft;
+    record();data.scripts[axis]={...data.scripts[axis],actions:draft.actions};delete data.metrics?.[axis];
+    commitSelected(data,axis,track);discardNormalization();dirty();controls();render();
+    const message=`${draft.mode==='drift'?'Removed slow drift from':'Normalized'} ${trackName(track)||'Main'} · ${axis}. Timing kept; Undo restores the original curve.${track?' Copy the wanted selection to Main when ready.':''}`;
+    $('normalizationStatus').textContent=message;status(message);
+};
+for(const input of $('normalizationPanel').querySelectorAll('input,select'))for(const event of ['input','change'])input.addEventListener(event,()=>{
+    discardNormalization('Settings changed. Preview the normalization before applying.');normalizationControls();render();
+});
+
 function reductionOptions() {
     const {data,axis,track}=selected(),list=data.scripts[axis].actions;
     const [start,end]=$('reductionScope').value==='whole'?[list[0].at,list.at(-1).at]:project.timeline.selection;
@@ -1348,10 +1445,10 @@ function reductionControls() {
 }
 $('previewReduction').onclick=()=>{
     if(!project)return;reductionControls();if($('previewReduction').disabled)return;
-    discardPattern();discardReduction();
+    discardPattern();discardReduction();discardNormalization();
     try{
         const {data,axis,track}=selected(),options=reductionOptions();
-        const result=reduceActions(data.scripts[axis].actions,{...options,protectedTimes:reductionBoundaries(project,track,axis,sceneCuts)});
+        const result=reduceActions(data.scripts[axis].actions,{...options,unbounded:!!track,protectedTimes:reductionBoundaries(project,track,axis,sceneCuts)});
         reductionDraft={...result,inside:result.actions.filter(p=>p.at>=result.start&&p.at<=result.end),key:reductionKey()};
         const error=result.tolerance?`maximum position change ${Number(result.maxError.toFixed(6))} / 100`:'exactly the same linear curve';
         $('reductionStatus').textContent=`Gold preview · ${result.before} → ${result.after} points · ${result.removed} removed · ${error}.${result.removed?' Apply changes this axis only; Undo restores it.':' No removable points under these settings.'}`;
@@ -1423,10 +1520,11 @@ function patternControls() {
 }
 function previewPattern() {
     if(!project)return;patternControls();if($("previewPattern").disabled)return;
-    discardPattern();discardReduction();
+    discardPattern();discardReduction();discardNormalization();
     try{
         const {data,axis,track}=selected(),[start,end]=project.timeline.selection,options=patternOptions();
         options.protectedTimes=reductionBoundaries(project,track,axis,sceneCuts);
+        options.unbounded=!!track;
         options.contextBounds=track?trackCoverage(project,track):[0,roundEven(project.metadata.duration_ms)];
         const result=(options.mode==="continue"?continuePattern:generatePattern)(data.scripts[axis].actions,start,end,options);
         patternDraft={...result,key:patternKey()};

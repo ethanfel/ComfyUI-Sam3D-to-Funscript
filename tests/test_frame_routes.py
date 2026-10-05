@@ -1,5 +1,6 @@
 """Real HTTP frame/thumbnail handlers with neutral media; no ComfyUI or GPU job."""
 import importlib
+import asyncio
 import sys
 import types
 from pathlib import Path
@@ -13,6 +14,7 @@ import cv2
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import numpy as np
+import torch  # Keep native modules outside the temporary sys.modules fixture.
 
 from sam3d_funscript.processing_store import ProcessingStore
 from sam3d_funscript.reference import source_info, atomic_json
@@ -44,6 +46,7 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         package.__path__ = [str(Path(__file__).resolve().parents[1])]
         folders = types.ModuleType('folder_paths')
         folders.get_output_directory = lambda: str(self.root)
+        folders.get_user_directory = lambda: str(self.root / 'user')
         server = types.ModuleType('server')
         server.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=web.RouteTableDef()))
         modules = patch.dict(sys.modules, {'frame_route_fixture': package, 'folder_paths': folders, 'server': server})
@@ -57,6 +60,117 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
+
+    async def test_foley_module_is_served_with_revalidation(self):
+        for name in ('folder-foley.mjs','folder-categories.mjs'):
+            response = await self.client.get('/sam3d_funscript/assets/'+name)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers['Cache-Control'], 'no-cache')
+            self.assertIn('export function ', await response.text())
+
+    async def test_foley_queue_is_idempotent_cancellable_and_separate_from_review(self):
+        from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
+        from frame_route_fixture.sam3d_funscript.foley import DEFAULTS
+        store=FolderStore(self.root/'sam3d_funscript'); listing=store.prepare(str(self.root),False)
+        folder,clip=listing['folder'],listing['entries'][0]['id']; queued=[]
+        server=sys.modules['server'].PromptServer.instance
+        server.prompt_queue=types.SimpleNamespace(get_current_queue=lambda:([],queued),delete_queue_item=lambda predicate:queued.__setitem__(slice(None),[item for item in queued if not predicate(item)]))
+        async def submit(owner,folder_id,clip_id,job): queued.append((0,job['prompt_id']))
+        base=f'/sam3d_funscript/foley/{folder}/{clip}'
+        with patch('frame_route_fixture.sam3d_funscript.foley_routes.submit',side_effect=submit) as enqueue, patch('frame_route_fixture.sam3d_funscript.foley_media.capabilities',return_value={'available':True,'models':{}}) as models:
+            response=await self.client.post(base+'/save',json={'settings':DEFAULTS,'mode':'inner_voice','speech':'A quiet thought.','instruction':'Room ambience','prompt':'Soft room sounds.'})
+            self.assertEqual(response.status,200)
+            first=await (await self.client.post(base+'/prompt',json={'request_id':'a'*32})).json()
+            second=await (await self.client.post(base+'/prompt',json={'request_id':'a'*32})).json()
+            self.assertEqual(first['job']['id'],second['job']['id']); self.assertEqual(enqueue.call_count,1)
+            self.assertEqual(first['job']['mode'],'inner_voice');self.assertEqual(first['job']['speech'],'A quiet thought.')
+            response=await self.client.post(base+'/prompt',json={'request_id':'b'*32}); self.assertEqual(response.status,409)
+            status=await (await self.client.post(base+'/status',json={})).json(); self.assertEqual(status['job']['state'],'queued')
+            self.assertIn('capabilities',status);models.reset_mock()
+            status=await (await self.client.post(base+'/status',json={'models':False})).json()
+            self.assertNotIn('capabilities',status);models.assert_not_called()
+            status=await (await self.client.post(base+'/status',json={'models':True})).json()
+            self.assertIn('capabilities',status);models.assert_called_once()
+            stopped=await (await self.client.post(base+'/stop',json={})).json(); self.assertEqual(stopped['job']['state'],'stopped'); self.assertEqual(queued,[])
+            retried=await (await self.client.post(base+'/retry',json={})).json(); self.assertEqual(retried['job']['id'],'a'*32); self.assertEqual(enqueue.call_count,2)
+            self.assertEqual(retried['job']['mode'],'inner_voice');self.assertEqual(retried['job']['speech'],'A quiet thought.')
+            await self.client.post(base+'/stop',json={})
+            with patch('frame_route_fixture.sam3d_funscript.foley_media.validate_models') as validate_models:
+                speech=await (await self.client.post(base+'/transcribe',json={'request_id':'c'*32})).json()
+                self.assertEqual(speech['job']['kind'],'transcribe');self.assertEqual(speech['job']['state'],'queued')
+                self.assertTrue(speech['speech_timing_supported']);validate_models.assert_not_called()
+                repeated=await (await self.client.post(base+'/transcribe',json={'request_id':'c'*32})).json()
+                self.assertEqual(repeated['job']['id'],speech['job']['id']);self.assertEqual(enqueue.call_count,3)
+                await self.client.post(base+'/stop',json={});self.assertFalse(queued)
+            self.assertEqual(store.read(folder)['decisions'],{})
+
+    async def test_foley_category_route_keeps_source_and_default(self):
+        import hashlib
+        from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
+        from frame_route_fixture.sam3d_funscript.foley import source_stamp
+        store=FolderStore(self.root/'sam3d_funscript');listing=store.prepare(str(self.root),False)
+        folder,clip=listing['folder'],listing['entries'][0]['id']
+        _,video=store.entry(folder,clip);take='c'*32
+        audio=store.root/'foley'/folder/clip/take/'audio.flac';audio.parent.mkdir(parents=True);audio.write_bytes(b'fixture')
+        state=store.read(folder);state['foley']={'clips':{clip:{'selected':take,'takes':[dict(id=take,source=source_stamp(video),sha256=hashlib.sha256(b'fixture').hexdigest())]}}};store.write(state)
+        url=f'/sam3d_funscript/foley/{folder}/{clip}/category'
+        response=await self.client.post(url,json={'take':take,'category':'Sound/Rain'})
+        self.assertEqual(response.status,200);body=await response.json()
+        self.assertEqual(body['takes'][0]['category_paths'],['Sound/Rain']);self.assertEqual(body['selected'],take)
+        response=await self.client.post(url,json={'take':take,'category':'../escape'})
+        self.assertEqual(response.status,400)
+        response=await self.client.post(url,json={'take':take,'category':'Sound/Rain','remove':True})
+        self.assertEqual(response.status,200);body=await response.json()
+        self.assertEqual(body['takes'][0]['category_paths'],[]);self.assertEqual(body['selected'],take)
+        self.assertTrue(video.is_file());self.assertFalse((self.root/'Sound').exists())
+        response=await self.client.post(url.replace('/category','/delete'),json={'take':'../escape'})
+        self.assertEqual(response.status,400);self.assertTrue(audio.exists())
+        response=await self.client.post(url.replace('/category','/delete'),json={'take':take})
+        self.assertEqual(response.status,200);body=await response.json()
+        self.assertTrue(body['delete_supported']);self.assertEqual(body['takes'],[]);self.assertIsNone(body['selected'])
+        self.assertFalse(audio.parent.exists());self.assertTrue(video.is_file())
+
+    async def test_saved_editor_and_timeline_are_conditional_file_snapshots(self):
+        from frame_route_fixture.sam3d_funscript.editor import EditorStore
+        from frame_route_fixture.sam3d_funscript.processing_store import ProcessingStore as RouteStore
+        editors=EditorStore(self.root/'sam3d_funscript');session='b'*32
+        state={'revision':1,'project':{'neutral':'x'*100000}}
+        editors.write(session,state)
+        url='/sam3d_funscript/editors/'+session
+        with patch.object(EditorStore,'read',side_effect=AssertionError('GET must not parse the project')):
+            response=await self.client.get(url);self.assertEqual(response.status,200)
+            tag=response.headers['ETag'];self.assertEqual(await response.json(),state)
+            response=await self.client.get(url,headers={'If-None-Match':tag})
+            self.assertEqual(response.status,304);self.assertEqual(await response.read(),b'')
+            state['revision']=2;editors.write(session,state)
+            response=await self.client.get(url,headers={'If-None-Match':tag})
+            self.assertEqual(response.status,200);self.assertEqual((await response.json())['revision'],2)
+            self.assertNotEqual(response.headers['ETag'],tag)
+        with patch.object(RouteStore,'read',side_effect=AssertionError('GET must not parse the plan')):
+            response=await self.client.get(self.base);tag=response.headers['ETag'];await response.read()
+            response=await self.client.get(self.base,headers={'If-None-Match':tag});self.assertEqual(response.status,304)
+            state=self.store.read(self.session);state['revision']+=1;self.store.write(state)
+            response=await self.client.get(self.base,headers={'If-None-Match':tag});self.assertEqual(response.status,200)
+            self.assertEqual((await response.json())['revision'],state['revision'])
+        response=await self.client.get('/sam3d_funscript/editors/'+'c'*32)
+        self.assertIsNone(await response.json())
+
+    async def test_editor_save_does_not_block_other_requests(self):
+        from frame_route_fixture.sam3d_funscript.editor import EditorStore
+        entered=threading.Event();release=threading.Event();threads=[]
+        def save(*args):
+            threads.append(threading.get_ident());entered.set()
+            if not release.wait(5):raise RuntimeError('Save did not run in a worker')
+            return {'revision':2}
+        with patch.object(EditorStore,'save',side_effect=save):
+            pending=asyncio.create_task(self.client.post('/sam3d_funscript/editors/'+'b'*32,json={'project':{},'revision':1}))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                response=await asyncio.wait_for(self.client.get('/sam3d_funscript/reference-capabilities'),1)
+                self.assertEqual(response.status,200);await response.read()
+                self.assertNotEqual(threads[0],threading.get_ident())
+            finally:release.set()
+            response=await pending;self.assertEqual(await response.json(),{'revision':2})
 
     async def test_dataset_upload_routes_and_asset(self):
         from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
@@ -77,6 +191,16 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.post(url + '/dataset_upload', json=body)
                 self.assertEqual(response.status, 200, await response.text())
                 start.assert_called_once_with(listing['folder'], 'tester/example')
+            options = dict(encrypted=True, category='Example month', encryption_key='synthetic-route-test-key', simulate=True)
+            start.reset_mock()
+            response = await self.client.post(url + '/dataset_upload', json={'repo': '', **options})
+            self.assertEqual(response.status, 200, await response.text())
+            start.assert_called_once_with(listing['folder'], '', **options)
+            options = dict(videos=True, encrypted=True, encryption_key='synthetic-video-route-key', simulate=True)
+            start.reset_mock()
+            response = await self.client.post(url + '/dataset_upload', json={'repo': '', **options})
+            self.assertEqual(response.status, 200, await response.text())
+            start.assert_called_once_with(listing['folder'], '', **options)
         response = await self.client.get('/sam3d_funscript/assets/folder-upload.mjs')
         self.assertEqual(response.status, 200, await response.text())
 
@@ -138,6 +262,21 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         store.open(listing['folder'], clip)
         editor = store.editors.read(entry['editor_session'])
         with patch.object(FolderStore, 'scan', side_effect=AssertionError('Unnecessary library scan')):
+            response = await self.client.post(url + '/auto_quality', json={'clip': clip})
+            self.assertEqual(response.status, 200, await response.text())
+            suggestion = await response.json()
+            self.assertEqual((suggestion['clip'], suggestion['auto_quality']['level']), (clip, 0))
+            self.assertNotIn('entries', suggestion, 'Analysis returns only derived metadata for this clip')
+            with patch.dict(ACTIVE, {entry['timeline']: -1}):
+                response = await self.client.post(url + '/auto_quality', json={'clip': clip})
+                self.assertEqual(response.status, 409, await response.text())
+            state=store.read(listing['folder']);state['decisions'][clip]['batch_result']='ready';store.write(state)
+            response=await self.client.post(url+'/manual_review',json={'clip':clip,'signature':'stale'})
+            self.assertEqual(response.status,409,await response.text())
+            response=await self.client.post(url+'/manual_review',json={'clip':clip,'signature':None})
+            self.assertEqual(response.status,200,await response.text())
+            returned=(await response.json())['entries'][0]
+            self.assertEqual((returned['review_pool'],returned['status']),('manual','pending'))
             response = await self.client.post(url + '/intensity', json={'clip': clip})
             self.assertEqual(response.status, 200, await response.text())
             estimate = await response.json()
@@ -278,7 +417,9 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         folder=library.folders.prepare(str(self.root))['folder'];base='/sam3d_funscript/civitai/'+folder
         response=await self.client.get(base);self.assertEqual(response.status,200)
         data=await response.json();entry=data['items']['123'][0]
-        self.assertTrue(data['video_galleries'])
+        self.assertTrue(data['video_galleries']);self.assertTrue(data['tag_browsing'])
+        self.assertTrue(data['card_categories'])
+        self.assertTrue(data['tag_search'])
         self.assertEqual((data['metadata']['known'],data['metadata']['total']),(0,1))
         response=await self.client.get(base+'/local/'+entry['id'],headers={'Range':'bytes=0-31'})
         self.assertEqual(response.status,206);self.assertEqual(len(await response.read()),32)
@@ -289,6 +430,18 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(module,'fetch_json',return_value={'items':[{'id':123,'postId':77,'username':'Creator','type':'video','url':'https://image.civitai.com/key/uuid/width=450/123.mp4'}]}):
             response=await self.client.post(base+'/gallery',json={'kind':'post','id':'123','postId':'77'})
             self.assertEqual(response.status,200,await response.text());self.assertEqual((await response.json())['gallery']['post_id'],'77')
+        with patch.object(module,'fetch_json',return_value={'result':{'data':{'json':[{'id':44,'name':'realistic'}]}}}) as fetch:
+            response=await self.client.post(base+'/tags',json={'id':'123','site':'civitai.red'})
+            self.assertEqual(response.status,200,await response.text());self.assertEqual((await response.json())['tags'],[{'id':'44','name':'realistic'}])
+            fetch.assert_called_once()
+        with patch.object(module,'fetch_json') as fetch:
+            response=await self.client.post(base+'/tags',json={'id':'123','site':'civitai.red'})
+            self.assertEqual(response.status,200);fetch.assert_not_called()
+        response=await self.client.post(base+'/tags',json={'id':'../123'});self.assertEqual(response.status,400)
+        with patch.object(module,'fetch_json',return_value={'result':{'data':{'json':{'items':[{'id':44,'name':'realistic'}]}}}}):
+            response=await self.client.post(base+'/tag_search',json={'query':'realistic','site':'civitai.red'})
+            self.assertEqual(response.status,200,await response.text());self.assertEqual((await response.json())['tags'],[{'id':'44','name':'realistic'}])
+        response=await self.client.post(base+'/tag_search',json={'query':[]});self.assertEqual(response.status,400)
         response=await self.client.post(base+'/gallery',json={'kind':'post','id':'../123'})
         self.assertEqual(response.status,400)
         with patch.object(module,'fetch_json') as fetch:
@@ -306,8 +459,32 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,400)
         for action,body in [('browse',[]),('category',{'name':'../outside'}),('download',{'id':'../123','category':'Dance'})]:
             response=await self.client.post(base+'/'+action,json=body);self.assertEqual(response.status,400)
+        destination='/sam3d_funscript/folders/'+folder+'/civitai_category'
+        response=await self.client.post(destination,json={'id':'123','clip':entry['id'],'category':'Library/Example'})
+        self.assertEqual(response.status,200,await response.text())
+        moved=await response.json();self.assertTrue(moved['relocated'])
+        self.assertEqual(next(e for e in moved['listing']['entries'] if e['id']==entry['id'])['name'],'Library/Example/Neutral_civitai_123_original.mp4')
+        response=await self.client.get(base+'/local/'+entry['id'],headers={'Range':'bytes=0-31'})
+        self.assertEqual(response.status,206);self.assertEqual(len(await response.read()),32)
+        response=await self.client.post(destination,json={'id':'123','clip':entry['id'],'category':'../escape'})
+        self.assertEqual(response.status,400)
         for name in ('civitai-browser.mjs','civitai-queue.mjs','civitai-browser.css'):
             self.assertEqual((await self.client.get('/sam3d_funscript/assets/'+name)).status,200)
+
+    async def test_civitai_userscript_discovers_registered_libraries_without_media_requests(self):
+        from sam3d_funscript.folder_store import FolderStore
+        store=FolderStore(self.root/'sam3d_funscript');listing=store.prepare(str(self.root))
+        module=importlib.import_module('frame_route_fixture.sam3d_funscript.civitai_library')
+        with patch.object(module.FolderStore,'scan') as scan,patch.object(module,'fetch_json') as fetch:
+            response=await self.client.get('/sam3d_funscript/civitai')
+            self.assertEqual(response.status,200);self.assertEqual(response.headers['Cache-Control'],'no-store')
+            body=await response.json()
+        self.assertEqual(body,dict(libraries=[dict(folder=listing['folder'],root=str(self.root),recursive=True,available=True)],errors=[]))
+        scan.assert_not_called();fetch.assert_not_called()
+        response=await self.client.get('/sam3d_funscript/civitai-companion.user.js')
+        self.assertEqual(response.status,200);self.assertEqual(response.headers['Cache-Control'],'no-cache')
+        source=await response.text();self.assertIn('// ==UserScript==',source);self.assertNotIn('GM_download',source)
+
 
     async def test_civitai_queue_actions_persist_without_starting_downloads(self):
         from sam3d_funscript.folder_store import FolderStore
@@ -318,8 +495,11 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
             response=await self.client.post(url,json={'action':'add','items':[{'id':'123','name':'Neutral clip'}]})
             self.assertEqual(response.status,200);queue=await response.json()
             self.assertEqual(queue['items'][0]['state'],'waiting')
+            self.assertTrue(list((self.root/'user'/'sam3d_funscript_recovery').glob('*/folders.sqlite3')))
+            store.path(folder).unlink()
             response=await self.client.get('/sam3d_funscript/civitai/'+folder)
             self.assertEqual((await response.json())['queue']['items'],queue['items'])
+            self.assertTrue(store.path(folder).is_file(),'The live API restores its independently stored queue')
             start='/sam3d_funscript/folders/'+folder+'/queue_start'
             response=await self.client.post(start,json={});self.assertEqual(response.status,200)
             self.assertEqual((await response.json())['stage'],'queued')

@@ -41,6 +41,34 @@ class FolderQueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):queue.change(self.folder,'add',{'items':[{'id':'4'},{'id':'invalid'}]})
         self.assertEqual(len(queue.read(self.folder)['items']),3)
 
+    def test_missing_queue_record_recovers_order_and_pending_destinations(self):
+        queue=self.queue([1,2,3]);queue.change(self.folder,'first',{'key':queue.read(self.folder)['items'][2]['key']})
+        expected=queue.read(self.folder)
+        self.folders.path(self.folder).unlink()
+        self.assertEqual(FolderQueue(self.library.root).read(self.folder),expected)
+        self.assertEqual([r['id'] for r in expected['items']],['3','1','2'])
+        self.assertTrue(all(r['category']=='Dance' for r in expected['items']))
+
+    def test_record_loss_between_clips_does_not_rerun_completed_work(self):
+        self.network();queue=self.queue([1,2]);calls=[]
+        def process(entry):
+            calls.append(entry['civitai_id'])
+            self.folders.path(self.folder).unlink()
+        result=queue.run(self.folder,queue.start(self.folder)['ticket'],process)
+        self.assertEqual(calls,['1','2'])
+        self.assertEqual(result['stage'],'complete')
+        self.assertTrue(all(row['state']=='ready' for row in queue.read(self.folder)['items']))
+
+    def test_recovered_old_runtime_keeps_queue_and_marks_active_work_interrupted(self):
+        queue=self.queue([1,2]);queue.start(self.folder)
+        state=self.folders.read(self.folder);state['processing_queue']['items'][0]['state']='processing';self.folders.write(state)
+        self.folders.path(self.folder).unlink()
+        with patch('sam3d_funscript.folder_queue.RUNTIME','another-process'):
+            recovered=FolderQueue(self.library.root).read(self.folder)
+        self.assertEqual(recovered['stage'],'interrupted')
+        self.assertEqual([r['state'] for r in recovered['items']],['interrupted','waiting'])
+        self.assertEqual([r['id'] for r in recovered['items']],['1','2'])
+
     def test_set_aside_preserves_draft_files_and_category_across_reloads(self):
         self.network();queue=self.queue([1,2,3])
         queue.run(self.folder,queue.start(self.folder)['ticket'],lambda entry:None)

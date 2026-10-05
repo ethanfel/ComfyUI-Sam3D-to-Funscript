@@ -10,7 +10,22 @@ from .reference import atomic_json
 LOCK = threading.RLock()
 RUNNING = set()
 PUBLIC_FIELDS = ('creator_username', 'post_id', 'civitai_metadata')
-DETAIL_FIELDS = ('created_at', 'width', 'height', 'base_model', 'model_version_ids', 'content_rating', 'stats', 'site', 'fetched_at')
+DETAIL_FIELDS = ('created_at', 'width', 'height', 'base_model', 'model_version_ids', 'content_rating', 'stats', 'site', 'fetched_at', 'tags', 'tags_site', 'tags_fetched_at')
+
+
+def source_tags(value):
+    """Keep Civitai IDs with names; local tagger labels are not remote IDs."""
+    from .civitai_library import video_id
+    tags = {}
+    if not isinstance(value, list): return []
+    for tag in value[:500]:
+        if not isinstance(tag, dict): continue
+        name = tag.get('name')
+        if not isinstance(name, str) or not name.strip() or len(name) > 120 or any(ord(c) < 32 for c in name): continue
+        try: identifier = video_id(tag.get('id'))
+        except ValueError: continue
+        tags[identifier] = dict(id=identifier, name=name.strip())
+    return list(tags.values())
 
 
 def from_api(raw, site):
@@ -37,6 +52,8 @@ def from_api(raw, site):
         metadata['stats'] = {key: value for key, value in raw['stats'].items()
                              if key in ('cryCount', 'laughCount', 'likeCount', 'dislikeCount', 'heartCount', 'commentCount', 'collectedCount')
                              and type(value) is int and value >= 0}
+    if isinstance(raw.get('tags'), list):
+        metadata.update(tags=source_tags(raw['tags']), tags_site=site, tags_fetched_at=metadata['fetched_at'])
     return metadata
 
 
@@ -79,6 +96,14 @@ class CivitaiMetadata:
                 if not metadata: continue
                 identifier = record['id']; old = saved.get(identifier, {})
                 saved[identifier] = {**old, **metadata} if metadata['fetched_at'] >= old.get('fetched_at', '') else {**metadata, **old}
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(self.path, saved)
+
+    def save_tags(self, identifier, site, tags):
+        with LOCK:
+            saved = self.read()
+            record = saved.setdefault(identifier, dict(id=identifier))
+            record.update(tags=tags, tags_site=site, tags_fetched_at=datetime.now(timezone.utc).isoformat())
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(self.path, saved)
 

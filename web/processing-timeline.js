@@ -1,4 +1,4 @@
-import {isFolder,folderDescriptor,folderPages,attachFolder,adoptFolder,detachFolder,updateFolderNode,setupFolder} from "./folder.mjs?v=review-save-lock-1";
+import {isFolder,folderDescriptor,folderPages,attachFolder,adoptFolder,detachFolder,updateFolderNode,setupFolder} from "./folder.mjs?v=replace-scripts-1";
 import {openWorkspace,registerWorkspaceTool,refreshWorkspaces} from "./workspace.mjs";
 import {app} from "../../scripts/app.js";
 import {api} from "../../scripts/api.js";

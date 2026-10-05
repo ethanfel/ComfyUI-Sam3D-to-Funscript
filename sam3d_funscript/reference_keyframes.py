@@ -6,7 +6,7 @@ def reference_keys(config):
     return config.get("keyframes") or [{"frame": 0, "points": config.get("points", [])}]
 
 
-def validate_keys(keys, frame_count=None, complete=True):
+def validate_keys(keys, frame_count=None, complete=True, minimum_points=3):
     if not isinstance(keys, list) or not keys or any(not isinstance(k, dict) for k in keys):
         raise ValueError("Reference keyframes must be a nonempty list")
     frames = [k.get("frame") for k in keys]
@@ -24,8 +24,9 @@ def validate_keys(keys, frame_count=None, complete=True):
             raise ValueError("Unconfirmed points must identify slots on their keyframe")
         if complete and pending:
             raise ValueError("Review and reposition unconfirmed points on reference keyframes before tracking")
-    if complete and (min(len(k.get("points", [])) for k in keys) < 3 or len({len(k["points"]) for k in keys}) != 1):
-        raise ValueError("Mark the same numbered points on every reference keyframe (at least three per frame)")
+    if complete and (min(len(k.get("points", [])) for k in keys) < minimum_points or len({len(k["points"]) for k in keys}) != 1):
+        minimum = 'three' if minimum_points == 3 else str(minimum_points)
+        raise ValueError(f"Mark the same numbered points on every reference keyframe (at least {minimum} per frame)")
 
 
 def merge_tracks(tracks, visible, keys, times, tolerance):

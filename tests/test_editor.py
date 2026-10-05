@@ -11,6 +11,61 @@ from sam3d_funscript.editor import initialize, merge_projects, EditorStore, Conf
 
 
 class EditorTests(unittest.TestCase):
+    def test_unbounded_source_survives_saving_and_reprocessing_with_bounded_exports(self):
+        project = copy.deepcopy(self.initial)
+        track = project['timeline']['tracks'][0]
+        track['curve_actions'] = [{'at': 0, 'pos': -70}, {'at': 300, 'pos': 170}, {'at': 900, 'pos': -20}]
+        track['edited'] = True
+        validate(project)
+        with tempfile.TemporaryDirectory() as directory:
+            store = EditorStore(directory)
+            _, revision = store.export('a'*32, self.initial, lambda data: export_project(data, directory))
+            store.save('a'*32, project, revision)
+            saved = store.read('a'*32)['project']
+            self.assertEqual(saved, project)
+            path = export_project(saved, directory)
+            self.assertEqual(json.loads(path.read_text())['timeline']['tracks'][0]['curve_actions'], track['curve_actions'])
+            for script in Path(directory).rglob('*.funscript'):
+                self.assertTrue(all(0 <= p['pos'] <= 100 for p in json.loads(script.read_text())['actions']))
+        incoming = copy.deepcopy(self.mouth)
+        incoming['raw'][0][0] += 1
+        merged = merge_projects(project, initialize(incoming), preserve_main=True)
+        self.assertEqual(merged['timeline']['tracks'][0], track)
+        track.pop('edited')
+        merged = merge_projects(project, initialize(incoming), preserve_main=True)
+        self.assertNotIn('curve_actions', merged['timeline']['tracks'][0], 'new detection cannot retain an old editable curve')
+
+    def test_source_curve_validation_does_not_relax_funscript_limits(self):
+        for curve in ([], None, [{'at': -1, 'pos': 0}], [{'at': 0, 'pos': True}],
+                      [{'at': 0, 'pos': float('inf')}], [{'at': 0, 'pos': .5}],
+                      [{'at': 0, 'pos': 2**53}], [{'at': 0, 'pos': 50}, {'at': 0, 'pos': 51}]):
+            project = copy.deepcopy(self.initial)
+            project['timeline']['tracks'][0]['curve_actions'] = curve
+            with self.subTest(curve=curve), self.assertRaises(ValueError):
+                validate(project)
+        for source in (True, False):
+            project = copy.deepcopy(self.initial)
+            script = project['timeline']['tracks'][0]['script'] if source else project['scripts']['L0']
+            script['actions'][0]['pos'] = 150
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                validate(project)
+
+    def test_splitting_preserves_unbounded_source_detail_inside_each_new_section(self):
+        from sam3d_funscript.processing_split import split_editor
+        project = copy.deepcopy(self.initial)
+        project['timeline']['sources'][0]['data']['metadata']['processing_region'] = {'id': 'region'}
+        track = project['timeline']['tracks'][0]
+        track['edited'] = True
+        track['curve_actions'] = [{'at': 0, 'pos': -50}, {'at': 500, 'pos': 150},
+                                  {'at': 1000, 'pos': -50}, {'at': 1500, 'pos': 150}, {'at': 2000, 'pos': -50}]
+        groups = {'region': [{'id': 'region', 'name': 'first', 'start_ms': 0, 'end_ms': 1000},
+                             {'id': 'second', 'name': 'second', 'start_ms': 1000, 'end_ms': 2000}]}
+        split = split_editor(project, groups, {})
+        self.assertEqual(len(split['timeline']['tracks']), 2)
+        for child, points in zip(split['timeline']['tracks'], [track['curve_actions'][:3], track['curve_actions'][2:]]):
+            self.assertEqual(child['curve_actions'], points)
+            self.assertTrue(all(0 <= p['pos'] <= 100 for p in child['script']['actions']))
+        self.assertEqual(split['scripts'], project['scripts'])
     def setUp(self):
         sequence = fixture(72)
         self.mouth = build_project(sequence, {'target_anchor': 'mouth'})

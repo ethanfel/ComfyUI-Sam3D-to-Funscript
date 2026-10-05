@@ -1,5 +1,6 @@
 """User-triggered uploads, independent of the ComfyUI processing queue."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -8,13 +9,15 @@ from datetime import datetime, timezone
 
 from .folder_store import FolderStore
 from .processing_store import PlanConflict
-from .public_dataset import build_dataset, publish_dataset
+from .public_dataset import build_dataset, publish_dataset, validate_category
+from .encrypted_dataset import crypto_available, validate_key, encrypt_snapshot, decrypt_snapshot, publish_encrypted_dataset
+from .encrypted_sync import sync_snapshot
 from .reference import atomic_json
 
 
 LOCK = threading.RLock()
 RUNNING = set()
-ACTIVE = ('building', 'uploading')
+ACTIVE = ('building', 'scanning', 'encrypting', 'verifying', 'uploading')
 
 
 def credentials():
@@ -43,40 +46,98 @@ class DatasetUpload:
         return state
 
     def read(self, folder):
-        self.store.read(folder)
+        workspace = self.store.read(folder)
+        root = Path(workspace['root'])
+        categories = set()
+        if root.is_dir():
+            for path in root.iterdir():
+                if path.is_dir() and not path.is_symlink():
+                    try:
+                        categories.add(validate_category(path.name))
+                    except ValueError:
+                        pass
+        for record in workspace.get('civitai', {}).values():
+            category = record.get('category')
+            if isinstance(category, str) and record.get('state') != 'rejected':
+                try:
+                    categories.add(validate_category(category.split('/')[0]))
+                except ValueError:
+                    pass
+        for record in workspace.get('foley', {}).get('clips', {}).values():
+            for take in record.get('takes', []):
+                for path in take.get('category_paths', []):
+                    try:
+                        categories.add(validate_category(path.split('/')[0]))
+                    except (ValueError, AttributeError):
+                        pass
         with LOCK:
             state = self._read(folder)
             if state['job']['stage'] in ACTIVE and (str(self.store.root), folder) not in RUNNING:
-                state['job'] = dict(stage='interrupted', error='ComfyUI restarted during the upload. Check the dataset before retrying.')
+                error = ('ComfyUI restarted during the simulation. Enter your key to simulate again.'
+                         if state['job'].get('simulate') else
+                         'ComfyUI restarted during the upload. Check the dataset before retrying.')
+                state['job'] = {**state['job'], 'stage': 'interrupted', 'error': error}
             return {**state, **credentials(), 'video_metadata': True,
+                    'encryption_supported': True, 'encryption_available': crypto_available(),
+                    'encrypted_video_uploads': workspace.get('kind') != 'h3',
+                    'combined_uploads': workspace.get('kind') != 'h3', 'incremental_scripts': True,
+                    'categories': sorted(categories),
                     'busy': any(root == str(self.store.root) for root, _ in RUNNING)}
 
-    def start(self, folder, repo):
+    def start(self, folder, repo, *, encrypted=False, category=None, encryption_key=None, simulate=False, videos=False, include_videos=False):
+        if any(type(value) is not bool for value in (encrypted, simulate, videos, include_videos)):
+            raise ValueError('Encryption and simulation options must be true or false.')
+        if include_videos and (videos or simulate):
+            raise ValueError('Choose combined sync or a separate local check.')
+        if videos and (not encrypted or category is not None):
+            raise ValueError('Video uploads are always encrypted and include all categories.')
+        if encrypted:
+            if not videos: validate_category(category)
+        elif category is not None or simulate:
+            raise ValueError('Choose encrypted mode to select a category or simulate encryption.')
+        if encrypted or include_videos:
+            validate_key(encryption_key)
+        elif encryption_key is not None:
+            raise ValueError('Choose encrypted mode to select a category or simulate encryption.')
         auth = credentials()
-        if not auth['available']:
+        if not simulate and not auth['available']:
             raise ValueError('Install huggingface_hub in the ComfyUI Python environment, then retry.')
-        from huggingface_hub.utils import validate_repo_id
-        if not isinstance(repo, str):
-            raise ValueError('Enter a Hugging Face repository as account/dataset.')
-        repo = repo.strip()
-        validate_repo_id(repo)
-        if repo.count('/') != 1:
-            raise ValueError('Use account/dataset, for example your-account/your-dataset.')
-        if not auth['authenticated']:
-            raise ValueError('Sign in on the ComfyUI server with hf auth login, or set HF_TOKEN, then retry.')
-        self.store.read(folder)
+        if not simulate:
+            from huggingface_hub.utils import validate_repo_id
+            if not isinstance(repo, str):
+                raise ValueError('Enter a Hugging Face repository as account/dataset.')
+            repo = repo.strip()
+            validate_repo_id(repo)
+            if repo.count('/') != 1:
+                raise ValueError('Use account/dataset, for example your-account/your-dataset.')
+            if not auth['authenticated']:
+                raise ValueError('Sign in on the ComfyUI server with hf auth login, or set HF_TOKEN, then retry.')
+        workspace = self.store.read(folder)
+        if (videos or include_videos) and workspace.get('kind') == 'h3':
+            raise ValueError('Video backup is available in Folder workspaces.')
+        if encrypted and not videos and category not in self.read(folder)['categories']:
+            raise ValueError('The selected main category is unavailable. Refresh categories and choose again.')
         with LOCK:
             if any(root == str(self.store.root) for root, _ in RUNNING):
                 raise PlanConflict('A dataset upload is already running. Wait for it to finish.')
             state = self._read(folder)
-            state.update(repo=repo,
-                         job=dict(stage='building', repo=repo, started_at=datetime.now(timezone.utc).isoformat()))
+            if not simulate:
+                state['repo'] = repo
+            if not videos:
+                state['metadata_encrypted'] = encrypted
+                state['metadata_category'] = category
+            state.update(job=dict(stage='building', repo=None if simulate else repo,
+                                  encrypted=encrypted, category=category, simulate=simulate,
+                                  videos=videos, combined=include_videos, phase='scripts' if include_videos else None,
+                                  started_at=datetime.now(timezone.utc).isoformat()))
             self.directory.mkdir(parents=True, exist_ok=True)
             atomic_json(self.path(folder), state)
             key = (str(self.store.root), folder)
             RUNNING.add(key)
             try:
                 threading.Thread(target=self.run, args=(folder, repo),
+                                 kwargs=dict(encrypted=encrypted, category=category, encryption_key=encryption_key, simulate=simulate,
+                                             **({'videos': True} if videos else {}), **({'include_videos':True} if include_videos else {})),
                                  daemon=True, name='s3f-dataset-upload').start()
             except Exception:
                 RUNNING.discard(key)
@@ -85,7 +146,7 @@ class DatasetUpload:
                 raise
             return self.read(folder)
 
-    def run(self, folder, repo):
+    def run(self, folder, repo, *, encrypted=False, category=None, encryption_key=None, simulate=False, videos=False, include_videos=False):
         def update(**fields):
             with LOCK:
                 state = self._read(folder)
@@ -96,17 +157,58 @@ class DatasetUpload:
 
         try:
             with tempfile.TemporaryDirectory(prefix='snapshot-', dir=self.directory) as temporary:
-                snapshot = Path(temporary) / 'dataset'
-                result = build_dataset(self.store.root, snapshot, folders=[folder], use_folder_approval=True)
-                summary = {key: value for key, value in result.items() if key != 'skipped'}
-                if not result['videos']:
-                    update(stage='empty', summary=summary, error='No eligible videos with Civitai IDs were found. Nothing was uploaded.')
+                script_result = None
+                if not videos:
+                    snapshot = Path(temporary) / 'dataset'
+                    options = dict(category=category) if encrypted else {}
+                    result = build_dataset(self.store.root, snapshot, folders=[folder], use_folder_approval=True, **options)
+                    summary = {key: value for key, value in result.items() if key != 'skipped'}
+                    if not result['videos']:
+                        if not include_videos:
+                            update(stage='empty', summary=summary, error='No eligible videos with Civitai IDs were found. Nothing was uploaded.')
+                            return
+                        script_result = {**summary, 'uploaded_files':0, 'unchanged_files':0}
+                    elif encrypted and simulate:
+                        update(stage='encrypting', summary=summary)
+                        encrypted_path = Path(temporary) / 'encrypted'
+                        bundle = encrypt_snapshot(snapshot, encrypted_path, encryption_key)
+                        update(stage='verifying')
+                        restored = Path(temporary) / 'verified'
+                        decrypt_snapshot(encrypted_path / bundle['bundle'], restored, encryption_key)
+                        if (restored / 'manifest.json').read_bytes() != (snapshot / 'manifest.json').read_bytes():
+                            raise ValueError('Encryption verification failed.')
+                        update(stage='simulated', result={**summary, **bundle}, finished_at=datetime.now(timezone.utc).isoformat())
+                        return
+                    elif encrypted:
+                        update(summary=summary)
+                        scope = hashlib.sha256(json.dumps([repo, category]).encode()).hexdigest()[:20]
+                        receipts = self.directory / (folder+'-scripts-'+scope+'.json')
+                        script_result = {**summary, **sync_snapshot(snapshot, repo, encryption_key, temporary, receipts, update)}
+                    else:
+                        update(stage='uploading', summary=summary)
+                        script_result = publish_dataset(snapshot, repo)
+                    if not include_videos:
+                        update(stage='complete', result=script_result, finished_at=datetime.now(timezone.utc).isoformat())
+                        return
+                    update(script_result=script_result, phase='videos', summary=None)
+                if videos or include_videos:
+                    if videos and (not encrypted or category is not None):
+                        raise ValueError('Video uploads are always encrypted and include all categories.')
+                    from .encrypted_videos import upload_videos
+                    receipts = self.directory / (folder+'-videos-'+hashlib.sha256((repo or '').encode()).hexdigest()[:20]+'.json')
+                    result = upload_videos(self.store, folder, repo, encryption_key, temporary, receipts, update, simulate=simulate)
+                    if include_videos:
+                        result['script_result'] = script_result
+                        if not result.get('commit') and script_result.get('commit'): result['commit'] = script_result['commit']
+                    stage = 'empty' if not result['video_files'] and not (script_result or {}).get('videos') else 'simulated' if simulate else 'complete'
+                    update(stage=stage, result=result, finished_at=datetime.now(timezone.utc).isoformat(),
+                           **({'error':'No videos are available in this library.'} if stage == 'empty' else {}))
                     return
-                update(stage='uploading', summary=summary)
-                published = publish_dataset(snapshot, repo)
-                update(stage='complete', result=published, finished_at=datetime.now(timezone.utc).isoformat())
         except Exception as error:
-            update(stage='error', error=str(error))
+            message = str(error)
+            if encryption_key:
+                message = message.replace(encryption_key, '[redacted]')
+            update(stage='error', error=message)
         finally:
             with LOCK:
                 RUNNING.discard((str(self.store.root), folder))

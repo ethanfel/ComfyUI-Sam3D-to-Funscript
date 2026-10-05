@@ -1,0 +1,3 @@
+# Optional encrypted Hugging Face dataset exports.
+huggingface_hub
+cryptography>=46.0.0

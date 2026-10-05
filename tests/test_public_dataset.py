@@ -50,6 +50,31 @@ class PublicDatasetTests(unittest.TestCase):
     def build(self, **kwargs):
         return build_dataset(self.store.root, self.destination, **kwargs)
 
+    def test_foley_categories_share_saved_main_files_and_keep_original_category(self):
+        from sam3d_funscript.foley import FoleyStore
+        clip,_,_ = self.clip(folder='Original/Scene',approved=True)
+        video = self.videos/'Original/Scene/PrivateCreator_civitai_123_original.mp4'
+        source = {k:fingerprint(video)[k] for k in ('size','mtime_ns')}
+        take = 'a'*32;path=self.store.root/'foley'/self.folder/clip/take/'audio.flac'
+        path.parent.mkdir(parents=True);path.write_bytes(b'neutral fixture audio')
+        state=self.store.read(self.folder)
+        state['foley']={'clips':{clip:{'takes':[dict(id=take,source=source,sha256=hashlib.sha256(path.read_bytes()).hexdigest(),duration_ms=1000,sample_rate=32000,prompt='Rain',settings={})]}}}
+        self.store.write(state)
+        foley=FoleyStore(self.store.root)
+        for category in ('Weather/Rain','Quiet/Room'):foley.categorize(self.folder,clip,take,category)
+        summary=self.build();self.assertEqual((summary['videos'],summary['variants'],summary['scripts']),(1,1,2))
+        self.assertEqual(self.index()['original_category_paths'],['Original/Scene'])
+        self.assertEqual(self.index()['category_paths'],['Original/Scene','Quiet/Room','Weather/Rain'])
+        script_row=json.loads((self.destination/'data/catalog.jsonl').read_text())
+        self.assertEqual(script_row['category_paths'],self.index()['category_paths'])
+        chosen=self.root/'weather';build_dataset(self.store.root,chosen,folders=[self.folder],category='Weather')
+        filtered=json.loads((chosen/'data/catalog.jsonl').read_text())
+        self.assertEqual(filtered['category_paths'],['Weather/Rain'])
+        self.assertEqual(filtered['scripts'],script_row['scripts'],'Same script paths/checksums in every classification')
+        from sam3d_funscript.dataset_upload import DatasetUpload
+        choices=DatasetUpload(self.store.root).read(self.folder)['categories']
+        self.assertTrue({'Original','Weather','Quiet'}<=set(choices))
+
     def index(self, identifier='123'):
         key = encoded_video_id(identifier)
         return json.loads((self.destination / f'index/{key[:2]}/{key}.json').read_text())
@@ -57,6 +82,17 @@ class PublicDatasetTests(unittest.TestCase):
     def metadata(self, identifier='123', creator='ActualCreator'):
         metadata=from_api(dict(id=identifier,username=creator,postId=77,width=640,height=960), 'civitai.red')
         CivitaiMetadata(self.store.root).save([dict(id=identifier,metadata=metadata)])
+
+    def test_clean_auto_tag_exports_without_turning_suggested_stars_into_human_quality(self):
+        from test_draft_quality import automatic_draft
+        clip,_,_=self.clip(quality=0)
+        self.store.record_auto_quality(self.folder,clip,automatic_draft())
+        self.build();validate_snapshot(self.destination)
+        row=json.loads((self.destination/'data/catalog.jsonl').read_text())
+        self.assertEqual(row['quality'],0)
+        self.assertEqual(row['review_status'],'draft')
+        self.assertEqual(row['tag_sources']['curve'],['clean auto draft'])
+        self.assertIn('clean auto draft',self.index()['tags'])
 
     def test_public_civitai_metadata_exports_for_scripts_and_unscripted_copies(self):
         self.clip(approved=True)

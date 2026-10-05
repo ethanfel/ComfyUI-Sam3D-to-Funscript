@@ -1,12 +1,15 @@
 from copy import deepcopy
 from pathlib import Path
+import os
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
 import numpy as np
+import torch
 
-from sam3d_funscript.automatic import available_scenes, person_envelopes, prepare_automatic
+from sam3d_funscript.automatic import PersonDetector, available_scenes, person_envelopes, prepare_automatic
 from sam3d_funscript.processing_timeline import normalize_plan, compile_jobs
 from test_processing_timeline import info, region
 
@@ -16,6 +19,21 @@ def sample(*boxes):
 
 
 class AutomaticTests(unittest.TestCase):
+    def test_cpu_detector_does_not_hide_gpus_from_a_later_server_restart(self):
+        try:
+            from ultralytics.utils.torch_utils import select_device
+        except ImportError:
+            self.skipTest('Optional Ultralytics detector is not installed')
+        with tempfile.TemporaryDirectory() as temporary,patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}):
+            detector=PersonDetector.__new__(PersonDetector)
+            detector.classes=[0];detector.confidence=.4;detector.workspace=SimpleNamespace(name=temporary)
+            def predict(image,**options):
+                self.assertEqual(select_device(options['device'],verbose=False),torch.device('cpu'))
+                return [SimpleNamespace(boxes=SimpleNamespace(xyxy=torch.empty((0,4)),conf=torch.empty((0,))))]
+            detector.model=SimpleNamespace(predict=predict)
+            self.assertEqual(detector(np.zeros((32,32,3),dtype=np.uint8)),[])
+            self.assertEqual(os.environ['CUDA_VISIBLE_DEVICES'],'0')
+
     def test_person_envelopes_follow_movement_and_expand_for_zoom(self):
         samples = [sample([.1, .2, .3, .6]), sample([.09, .15, .36, .7]), sample([.07, .1, .42, .8])]
         people, omitted = person_envelopes(samples)
@@ -61,7 +79,7 @@ class AutomaticTests(unittest.TestCase):
             changed = deepcopy(plan); changed['tracking'][0].update(update)
             self.assertEqual(available_scenes(current,cuts,changed,True)[1], [])
 
-    def test_preparation_reuses_detections_and_keeps_four_anchors_per_person(self):
+    def test_preparation_reuses_detections_and_keeps_five_anchors_per_person(self):
         current = info(); plan = normalize_plan({}, current)
         # Crowded scenes used to pass detection and then fail the eight-ROI limit.
         boxes = [[x, y, x+.2, y+.2] for y in (.05,.35,.65) for x in (.05,.35,.65)]
@@ -79,7 +97,8 @@ class AutomaticTests(unittest.TestCase):
             for r in output['tracking']:
                 self.assertTrue(r['isolate_subject'])
                 self.assertEqual(len(r['rois']),9)
-                self.assertEqual(r['candidate_people'], list(range(9))); self.assertEqual(len([r['anchor'],*r['additional_anchors']]),4)
+                self.assertEqual(r['candidate_people'], list(range(9)))
+                self.assertEqual(set([r['anchor'],*r['additional_anchors']]),{'pelvis','mouth','chest','left_hand','right_hand'})
                 for job in compile_jobs(output,current):
                     own = next(r for r in output['tracking'] if r['id']==job['region_id'])
                     self.assertGreaterEqual(job['context_start_ms'],own['start_ms']);self.assertLessEqual(job['context_end_ms'],own['end_ms'])

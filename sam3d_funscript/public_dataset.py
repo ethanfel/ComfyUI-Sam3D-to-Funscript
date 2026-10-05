@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import tempfile
 from collections import Counter
 from datetime import datetime, timezone
@@ -17,8 +18,8 @@ from .civitai_metadata import CivitaiMetadata, PUBLIC_FIELDS as CIVITAI_FIELDS, 
 
 SCHEMA = 's3f-public-funscripts/1'
 ID_PATTERN = re.compile(r'(?:^|_)civitai_([1-9]\d*)(?:_|\.)', re.I)
-PUBLIC_PATH = re.compile(r'(?:README\.md|LICENSE|data/(?:catalog|videos)\.jsonl|index/[a-f0-9]{2}/[a-f0-9]{64}\.json|scripts/[a-f0-9]{2}/[a-f0-9]{64}/[a-f0-9]{64}(?:\.(?:surge|sway|twist|roll|pitch))?\.funscript)')
-VIDEO_FIELDS = ('tags', 'tag_sources', 'audio_sync', 'categories', 'category_paths', *CIVITAI_FIELDS)
+PUBLIC_PATH = re.compile(r'(?:README\.md|LICENSE|data/(?:catalog|videos)\.jsonl|index/[a-f0-9]{2}/[a-f0-9]{64}\.json|scripts/[a-f0-9]{2}/[a-f0-9]{64}/[a-f0-9]{64}(?:\.(?:surge|sway|twist|roll|pitch))?\.funscript|audio/[a-f0-9]{2}/[a-f0-9]{64}/[a-f0-9]{64}\.flac)')
+VIDEO_FIELDS = ('tags', 'tag_sources', 'audio_sync', 'foley', 'foley_selected_at', 'foley_variants', 'original_category_paths', 'categories', 'category_paths', *CIVITAI_FIELDS)
 
 
 def encoded_video_id(identifier):
@@ -223,7 +224,8 @@ draft. Quality is the author's 0–5 rating; 0 means unrated. Hashes provide sta
 names, not anonymity: numeric Civitai IDs are present in the index and catalog.
 
 Each variant and catalog row includes `tags` (normalized lowercase labels) and
-`tag_sources` (civitai, local, manual). Automatic tags are suggestions, not verified
+`tag_sources` (civitai, local, manual, curve). The curve source can label a clean
+automatic draft; it does not approve a script. Automatic tags are suggestions, not verified
 identities or motion descriptions. User removals are excluded from export. The
 per-video index also includes tags from local copies without a usable script.
 
@@ -327,7 +329,20 @@ Drafts can contain tracking errors or incomplete
 coverage and are not automatically approved. An approved result edited afterward
 is labelled as a draft until approved again when folder approval labels are enabled.
 
-Category names and relative category paths are public. No videos, audio,
+`foley` is null for original sound, or describes an explicitly selected generated
+soundtrack: its dataset-relative `path`, SHA-256, duration, sample rate, prompt
+and generation settings. Download that FLAC and play it against the original
+Civitai video at the same timestamps; fall back to the original if unavailable.
+It does not modify `audio_sync`, script approval, identity or timing.
+`foley_variants` lists separately classified takes with audio descriptors, IDs,
+`category_paths` and `categories_updated_at`. They share the same video and scripts.
+`original_category_paths` keeps the physical classification; `category_paths`
+includes all classifications. Players can select a matching Foley by category,
+while `foley` remains the independent default. Empty variant category lists mark
+removed assignments and contain no audio path. Unclassified, unselected takes
+and short instructions stay local.
+
+Category names and relative category paths are public. No source videos/audio,
 thumbnails, original filenames, absolute local paths, private notes,
 model caches or API keys are included. Obtain videos separately through Civitai
 with the access required by that service. `start_ms` and `end_ms` describe each
@@ -336,12 +351,24 @@ axis's action extent, not a claim that every scene has been reviewed.
 
 
 def merge_video_metadata(left, right):
+    selected_at = lambda value: value.get('foley_selected_at', (value.get('foley') or {}).get('selected_at', 0))
+    sound = max((left, right), key=selected_at)
+    variants = {}
+    for variant in [*left.get('foley_variants', []), *right.get('foley_variants', [])]:
+        old = variants.get(variant['id'])
+        if old is None or variant.get('categories_updated_at', 0) >= old.get('categories_updated_at', 0):
+            variants[variant['id']] = variant
+    original_paths = set(left.get('original_category_paths', left.get('category_paths', []))) | set(right.get('original_category_paths', right.get('category_paths', [])))
+    paths = original_paths | {p for take in variants.values() for p in take['category_paths']}
+    categories = {PurePosixPath(path).name for path in paths}
+    for value in (left, right):
+        if 'original_category_paths' not in value: categories.update(value.get('categories', []))
     sources = {source: sorted(set(left.get('tag_sources', {}).get(source, [])) | set(right.get('tag_sources', {}).get(source, [])))
                for source in set(left.get('tag_sources', {})) | set(right.get('tag_sources', {}))}
     return dict(tags=sorted(set(left.get('tags', [])) | set(right.get('tags', []))), tag_sources=sources,
                 audio_sync=left.get('audio_sync', False) or right.get('audio_sync', False),
-                categories=sorted(set(left.get('categories', [])) | set(right.get('categories', []))),
-                category_paths=sorted(set(left.get('category_paths', [])) | set(right.get('category_paths', []))),
+                foley=sound.get('foley'), foley_selected_at=selected_at(sound), foley_variants=list(variants.values()),
+                original_category_paths=sorted(original_paths), categories=sorted(categories), category_paths=sorted(paths),
                 **merge_fields(left,right))
 
 
@@ -365,6 +392,10 @@ def catalog_files(indexes, files):
         index['preferred_variant'] = index['variants'][0]['variant_id'] if index['variants'] else None
         index_path = f'index/{key[:2]}/{key}.json'
         for variant in index['variants']:
+            variant['foley'] = index.get('foley')
+            variant['foley_selected_at'] = index.get('foley_selected_at', 0)
+            variant['foley_variants'] = index.get('foley_variants', [])
+            variant['original_category_paths'] = index.get('original_category_paths', [])
             variant.update({field:index[field] for field in CIVITAI_FIELDS})
             variant.setdefault('categories', sorted({PurePosixPath(path).name for path in variant.get('category_paths', [])}))
             catalog.append(dict(video_key=key, civitai_id=index['civitai_id'], index_path=index_path,
@@ -372,6 +403,10 @@ def catalog_files(indexes, files):
         files[index_path] = json_bytes(index)
         videos.append(dict(video_key=key, civitai_id=index['civitai_id'], index_path=index_path,
                            has_script=index['has_script'], **{field: index[field] for field in VIDEO_FIELDS}))
+    selected_audio = {row['foley']['path'] for row in videos if row.get('foley')}
+    selected_audio.update(take['path'] for row in videos for take in row.get('foley_variants', []) if take.get('path'))
+    for name in list(files):
+        if name.startswith('audio/') and name not in selected_audio: del files[name]
     files['data/catalog.jsonl'] = b''.join(json_bytes(row) for row in catalog)
     files['data/videos.jsonl'] = b''.join(json_bytes(row) for row in videos)
     with_scripts = sum(row['has_script'] for row in videos)
@@ -380,13 +415,23 @@ def catalog_files(indexes, files):
                 video_catalog='data/videos.jsonl', review_counts=dict(Counter(row['review_status'] for row in catalog)))
 
 
-def build_dataset(store_root, destination, *, folders=None, approved_only=False, min_quality=0, use_folder_approval=True):
+def validate_category(category):
+    if (not isinstance(category, str) or not category or category.startswith(('.', '~'))
+            or any(c in category for c in '/\\:')
+            or any(ord(c) < 32 or ord(c) == 127 for c in category)):
+        raise ValueError('Choose one main category, without a path or subfolder.')
+    return category
+
+
+def build_dataset(store_root, destination, *, folders=None, approved_only=False, min_quality=0, use_folder_approval=True, category=None):
     store = FolderStore(store_root)
     destination = Path(destination)
     if destination.exists():
         raise ValueError('Choose a new snapshot directory; existing exports are kept.')
     if type(min_quality) is not int or not 0 <= min_quality <= 5:
         raise ValueError('Quality must be between 0 and 5.')
+    if category is not None:
+        validate_category(category)
     folder_ids = folders if folders is not None else [p.stem for p in sorted((store.root / 'folders').glob('*.json'))]
     if not folder_ids:
         raise ValueError('No registered Folder workspaces found in this store.')
@@ -394,7 +439,14 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
     civitai_metadata=CivitaiMetadata(store_root).read()
     for folder in dict.fromkeys(folder_ids):
         state = store.read(folder)
+        if category is not None:
+            state = {**state, 'recursive': True}
         for entry in candidates(state):
+            original_in_scope = category is None or (entry.get('category_path') or '').split('/')[0] == category
+            sound = state.get('foley', {}).get('clips', {}).get(entry['clip'], {})
+            stamp = {k: entry['source'][k] for k in ('size', 'mtime_ns')}
+            if not original_in_scope and not any(t.get('source') == stamp and any(p.split('/')[0] == category for p in t.get('category_paths', [])) for t in sound.get('takes', [])):
+                continue
             try:
                 item, reason = snapshot_clip(store, state, entry, approved_only, min_quality, use_folder_approval)
             except (ValueError, KeyError, TypeError, OSError) as error:
@@ -406,10 +458,32 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
             try:
                 key = encoded_video_id(entry['identifier'])
                 decision = state.get('decisions', {}).get(entry['clip'], {})
+                original_paths = [entry['category_path']] if entry.get('category_path') and original_in_scope else []
                 metadata = dict(**tag_fields(decision), audio_sync=decision.get('audio_sync') is True,
-                                category_paths=[entry['category_path']] if entry.get('category_path') else [])
-                metadata['categories'] = [PurePosixPath(path).name for path in metadata['category_paths']]
+                                original_category_paths=original_paths, category_paths=original_paths)
                 metadata.update(public_fields(civitai_metadata.get(str(entry['identifier']))))
+                metadata['foley_selected_at'] = state.get('foley', {}).get('clips', {}).get(entry['clip'], {}).get('selected_at', 0)
+                from .foley import export_audio, export_classifications
+                metadata['foley_variants'], audio_files, errors = export_classifications(store_root,state,entry['clip'],key,entry['source'],category=category)
+                files.update(audio_files)
+                skipped.extend(dict(folder=folder,name=entry['name'],reason=error) for error in errors)
+                metadata['category_paths'] = sorted(set(original_paths) | {p for take in metadata['foley_variants'] for p in take['category_paths']})
+                metadata['categories'] = sorted({PurePosixPath(path).name for path in metadata['category_paths']})
+                if not original_in_scope and not metadata['category_paths']: continue
+                try:
+                    # A category-only export gets its matching soundtrack. This
+                    # also lets older players use the correct Foley for that export.
+                    matching = next((t for t in metadata['foley_variants'] if t['id'] == sound.get('selected') and t.get('path')), None)
+                    if not original_in_scope:
+                        matching = matching or next(t for t in metadata['foley_variants'] if t.get('path'))
+                        metadata['foley'], audio_files = matching, {}
+                        metadata['foley_selected_at'] = matching['categories_updated_at']
+                    else:
+                        metadata['foley'], audio_files = export_audio(store_root,state,entry['clip'],key,entry['source'])
+                    files.update(audio_files)
+                except (ValueError,OSError,KeyError):
+                    metadata['foley'] = None
+                    skipped.append(dict(folder=folder,name=entry['name'],reason='selected Foley unavailable; original retained'))
             except (ValueError, TypeError):
                 continue
             index = indexes.setdefault(key, dict(schema=SCHEMA, video_key=key, civitai_id=str(entry['identifier']), variants={}))
@@ -417,6 +491,7 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
             if item is None:
                 continue
             key, identifier, variant, contents = item
+            variant['category_paths'] = metadata['category_paths']
             prior = index['variants'].get(variant['variant_id'])
             category_paths = set(variant['category_paths']) | set(prior['category_paths'] if prior else [])
             tag_sources = {source: sorted(set(variant['tag_sources'].get(source, [])) | set((prior or {}).get('tag_sources', {}).get(source, []))) for source in set(variant['tag_sources']) | set((prior or {}).get('tag_sources', {}))}
@@ -546,6 +621,12 @@ def preserve_published_videos(directory, previous, read_previous, destination):
                 if hashlib.sha256(content).hexdigest() != script['sha256']:
                     raise ValueError('Published script does not match its index.')
                 contents[script['path']] = content
+        for audio in [*([index['foley']] if index.get('foley') else []), *index.get('foley_variants', [])]:
+            if not audio.get('path'): continue
+            content = contents.get(audio['path'])
+            if content is None: content = old_file(audio['path'])
+            if hashlib.sha256(content).hexdigest() != audio['sha256']: raise ValueError('Published Foley does not match its index.')
+            contents[audio['path']] = content
         indexes[key] = index
     counts = catalog_files(indexes, contents)
     card = contents['README.md'].decode('utf-8')
@@ -567,6 +648,7 @@ def preserve_published_videos(directory, previous, read_previous, destination):
 def publish_dataset(directory, repo_id):
     """Only this explicitly called function loads the optional Hub upload client."""
     from huggingface_hub import HfApi, hf_hub_download
+    from .encrypted_dataset import CARD, CARD_PATH, MANIFEST, encrypted_files
 
     manifest = validate_snapshot(directory)
     api = HfApi(endpoint='https://huggingface.co')
@@ -575,20 +657,52 @@ def publish_dataset(directory, repo_id):
     if info.private:
         raise ValueError('Choose a public dataset repository; this repository is private.')
     remote_files = {entry.rfilename for entry in info.siblings}
+    def read_previous(name):
+        return Path(hf_hub_download(repo_id, name, repo_type='dataset', revision=info.sha,
+                                   endpoint='https://huggingface.co')).read_bytes()
+    encrypted = None
+    if MANIFEST in remote_files:
+        encrypted = json.loads(read_previous(MANIFEST))
+        if not set(encrypted_files(encrypted)) <= remote_files:
+            raise ValueError('Encrypted repository is missing previously published files.')
     with tempfile.TemporaryDirectory(prefix='s3f-public-upload-') as temporary:
-        obsolete, retained = [], 0
+        obsolete, retained, previous = [], 0, None
         if 'manifest.json' in remote_files:
-            def read_previous(name):
-                return Path(hf_hub_download(repo_id, name, repo_type='dataset', revision=info.sha,
-                                           endpoint='https://huggingface.co')).read_bytes()
             previous = json.loads(read_previous('manifest.json'))
             directory, manifest, retained = preserve_published_videos(directory, previous, read_previous, Path(temporary) / 'dataset')
             obsolete = sorted(managed_files(previous).keys() - manifest['files'].keys())
-        elif remote_files - {'.gitattributes'}:
+        elif encrypted is None and remote_files - {'.gitattributes'}:
             raise ValueError('Choose an empty dataset or an earlier public funscript dataset export.')
-        result = api.upload_folder(repo_id=repo_id, repo_type='dataset', folder_path=str(directory),
-            allow_patterns=[*manifest['files'], 'manifest.json'], delete_patterns=obsolete or None,
-            parent_commit=info.sha, commit_message=f'Update funscripts: {manifest["videos"]} videos, {manifest["scripts"]} scripts')
-    return dict(url=f'https://huggingface.co/datasets/{repo_id}', commit=result.oid, retained_videos=retained,
+        old_files = managed_files(previous) if previous else {}
+        allowed = [name for name, checksum in manifest['files'].items()
+                   if old_files.get(name) != checksum or name not in remote_files]
+        uploaded_files = len(allowed)
+        unchanged_files = len(manifest['files']) - uploaded_files
+        if allowed or obsolete or previous is None or (
+                {k:v for k,v in manifest.items() if k != 'created_at'} !=
+                {k:v for k,v in previous.items() if k != 'created_at'}):
+            allowed.append('manifest.json')
+        if encrypted is not None and 'README.md' in encrypted['files']:
+            # Migrate legacy encrypted cards in the same commit that adds the public README.
+            stage = Path(temporary) / 'mixed'
+            for name in allowed:
+                target = stage / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(Path(directory) / name, target)
+            encrypted['files'].pop('README.md')
+            encrypted['files'][CARD_PATH] = hashlib.sha256(CARD).hexdigest()
+            (stage / CARD_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (stage / CARD_PATH).write_bytes(CARD)
+            (stage / MANIFEST).write_bytes(json_bytes(encrypted))
+            allowed += [CARD_PATH, MANIFEST]
+            directory = stage
+        commit = info.sha
+        if allowed or obsolete:
+            result = api.upload_folder(repo_id=repo_id, repo_type='dataset', folder_path=str(directory),
+                allow_patterns=allowed, delete_patterns=obsolete or None,
+                parent_commit=info.sha, commit_message=f'Update funscripts: {manifest["videos"]} videos, {manifest["scripts"]} scripts')
+            commit = result.oid
+    return dict(url=f'https://huggingface.co/datasets/{repo_id}', commit=commit, retained_videos=retained,
+                uploaded_files=uploaded_files, unchanged_files=unchanged_files,
                 **{key: manifest[key] for key in ('videos', 'variants', 'scripts', 'review_counts')},
                 **{key: manifest[key] for key in ('videos_with_scripts', 'metadata_only_videos') if key in manifest})

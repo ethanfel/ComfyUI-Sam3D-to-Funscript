@@ -99,8 +99,15 @@ def normalize_plan(raw, info):
                 raise ValueError("Region enabled and locked flags must be booleans")
             if lane == "tracking":
                 method = source.get("method", "sam3d")
+                if method == 'image_motion':
+                    from .image_motion import normalize_motion
+                    region.update(method=method, anchor='image_motion', additional_anchors=[], person=0,
+                        rois=[[0, 0, 1, 1]], settings={}, smoothing_ms=_number(source.get('smoothing_ms', 30), 'Smoothing'),
+                        image_motion=normalize_motion(source.get('image_motion', {}), info))
+                    plan[lane].append(region)
+                    continue
                 if method != "sam3d":
-                    raise ValueError("The supported pose tracking method is sam3d")
+                    raise ValueError("The supported tracking methods are sam3d and image_motion")
                 anchor, person = source.get("anchor", "pelvis"), source.get("person", 0)
                 rois = parse_rois(source.get("rois", [[0, 0, 1, 1]]))
                 if anchor != MASK_ANCHOR and anchor not in ANCHORS:
@@ -198,6 +205,10 @@ def compile_jobs(plan, info):
         if not region["enabled"]:
             continue
         left, right = region["start_ms"], region["end_ms"]
+        if region.get('method') == 'image_motion':
+            jobs.append(dict(id=digest([region['id'], left, right, None]), region_id=region['id'],
+                start_ms=left, end_ms=right, context_start_ms=left, context_end_ms=right, stabilization_id=None))
+            continue
         boundaries = {left, right}
         for stabilization in stabilizers:
             if overlaps_range(stabilization, left, right):
@@ -443,6 +454,8 @@ def assemble_projects(region_projects, plan, info):
             source['input'] += f":person{p['config']['target_person']}"
             source['label'] += f" · person {p['config']['target_person']}"
     project["timeline"]["latest"] = {s["input"]: s["id"] for s in project["timeline"]["sources"]}
+    if all(p['metadata'].get('image_motion') for p in ordered):
+        project['config']['enabled_axes'] = ['L0']
     for track, p in zip(project["timeline"]["tracks"], ordered):
         track["name"] = f"{p['metadata']['processing_region']['name']} · {p['config']['target_anchor'].replace('_', ' ')}"
         if p['metadata']['processing_region'].get('candidate_people'):
@@ -578,7 +591,7 @@ def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, check
         raise ValueError("A source mask cannot be used on independently stabilized regions. Use person ROIs here, or supply a matching stabilized mask outside this timeline.")
     if mask_video_range is not None and any(r["enabled"] and r["person"] != 0 for r in plan["tracking"]):
         raise ValueError("A mask video identifies one person. Set tracking person to 0 for masked regions.")
-    model = _model_identity(model_file)
+    model = _model_identity(model_file) if any(r['enabled'] and r.get('method') != 'image_motion' for r in plan['tracking']) else None
     _number(sample_fps, "Sample rate")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Batch size must be a positive integer")
@@ -617,6 +630,26 @@ def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, check
 
     for region in plan["tracking"]:
         if not region["enabled"]:
+            continue
+        if region.get('method') == 'image_motion':
+            from .image_motion import run_region
+            try:
+                image_project, entry, status = run_region(info, region, root, state['regions'].get(region['id']),
+                    operation, plan, checkpoint, use_cache, emit, interrupt)
+            except BaseException as error:
+                report['regions'].append(dict(id=region['id'], state='error', error=str(error)))
+                atomic_json(directory/'report.json', report)
+                raise
+            if entry:
+                state['regions'][region['id']] = entry
+                atomic_json(state_path, state)
+            coverage = image_project['metadata']['processing_coverage'] if image_project else []
+            report['regions'].append(dict(id=region['id'], region=deepcopy(region), start_ms=region['start_ms'], end_ms=region['end_ms'],
+                state=status, coverage=coverage, stabilization_regions=[], review=image_project['warnings'] if image_project else []))
+            if image_project:
+                projects.append(image_project)
+                report['completed_jobs'] += 1
+                report['total_jobs'] += 1
             continue
         region_jobs = [deepcopy(j) for j in jobs if j["region_id"] == region["id"]]
         dependencies = {j["stabilization_id"] for j in region_jobs} - {None}

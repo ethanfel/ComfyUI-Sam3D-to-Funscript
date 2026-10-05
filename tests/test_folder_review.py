@@ -16,6 +16,30 @@ class FolderReviewTests(unittest.TestCase):
     video = test_folder_store.FolderStoreTests.video
     edited = test_folder_store.FolderStoreTests.edited
 
+    def test_analysis_reuses_one_project_read_and_invalidates_after_edits_or_plan_changes(self):
+        entry=self.listing['entries'][0];editor=self.edited(entry)
+        with patch.object(self.store.editors,'read',wraps=self.store.editors.read) as read:
+            issues=self.store.issues(self.folder,entry['id'])
+            estimate=self.store.intensity_estimate(self.folder,entry['id'])
+            self.assertEqual(read.call_count,1)
+            issues.append({'reason':'Not a saved issue'})
+            self.assertNotIn({'reason':'Not a saved issue'},self.store.issues(self.folder,entry['id']))
+            self.assertEqual(estimate['revision'],editor['revision'])
+        editor['project']['scripts']['L0']['actions']=[{'at':0,'pos':50},{'at':1000,'pos':50}]
+        edited=self.store.editors.save(entry['editor_session'],editor['project'],editor['revision'])
+        with patch.object(self.store.editors,'read',wraps=self.store.editors.read) as read:
+            self.assertEqual(self.store.intensity_estimate(self.folder,entry['id'])['revision'],edited['revision'])
+            self.assertEqual(read.call_count,1)
+            plan=self.store.plans.read(entry['timeline']);plan['report']={'regions':[{'id':'changed','error':'New processing failure'}]};self.store.plans.write(plan)
+            self.assertTrue(any(i['reason']=='New processing failure' for i in self.store.issues(self.folder,entry['id'])))
+            self.assertEqual(read.call_count,2)
+
+    def test_version_from_approved_snapshot_does_not_read_full_editor_again(self):
+        entry=self.listing['entries'][0];editor=self.edited(entry)
+        with patch.object(self.store.editors,'read',side_effect=AssertionError('Unnecessary project read')):
+            version=self.store.save_version(self.folder,entry['id'],'Approved',project=editor['project'])
+        self.assertEqual(self.store.version(self.folder,entry['id'],version['id'])['scripts'],editor['project']['scripts'])
+
     def test_versions_restore_main_with_recovery_and_keep_source_and_sidecars(self):
         a=self.listing['entries'][0]; first=self.edited(a)
         version=self.store.save_version(self.folder,a['id'],'Gentler',first['revision'],4,'Keep this one')

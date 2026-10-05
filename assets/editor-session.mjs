@@ -69,12 +69,18 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
     const prefetching = () => window.frameElement?.dataset.prefetch === 'true';
     let revision = 0, baseContent, unconfirmed, pending = false, timer, retryTimer, retryDelay = 1000, saving, recovering, refreshing, failure, output = params.get('project');
     let unavailable = false;
+    const responseTag = Symbol('saved snapshot ETag');
+    let acceptedTag = null;
     const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(`s3f-editor-${session}`) : null;
     const editor = Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
-    async function read() {
-        const response = await fetch(endpoint, {cache: 'no-store', signal: AbortSignal.timeout(30000)});
+    async function read(checkUnchanged = false) {
+        const response = await fetch(endpoint, {cache: 'no-store', signal: AbortSignal.timeout(30000),
+            ...(checkUnchanged && acceptedTag ? {headers: {'If-None-Match': acceptedTag}} : {})});
+        if (response.status === 304 && checkUnchanged && acceptedTag) return undefined;
         if (!response.ok) throw Object.assign(new Error(await response.text()), {status: response.status});
-        return response.json();
+        const state = await response.json();
+        if (state) state[responseTag] = response.headers?.get('ETag') || null;
+        return state;
     }
     function saved() {clearTimeout(retryTimer);retryDelay = 1000;unconfirmed = null;failure = null;recovery(null);}
     function retryConnection(error) {
@@ -86,7 +92,7 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
     }
     function accept(state, keepView = true, id = output) {
         const current = snapshot(), sameMedia = sameVideoSource(current?.metadata?.source, state.project.metadata.source);
-        revision = state.revision; output = state.output || id;
+        revision = state.revision; output = state.output || id; acceptedTag = state[responseTag] || null;
         install(keepView ? withEditorView(state.project, current) : state.project, sameMedia, output);
         // Installation normalizes older project formats before editing begins.
         baseContent = editorContent(snapshot());
@@ -101,6 +107,7 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
         let conflicts = 0;
         while (pending) {
             pending = false;
+            acceptedTag = null;
             const project = snapshot(), content = editorContent(project);
             const body = JSON.stringify({revision, project}), sentRevision = revision;
             let response;
@@ -174,15 +181,17 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
         if (refreshing) return refreshing;
         refreshing = (async () => {
             await flush();
-            const state = await read();
-            const reason = await validate(state?.project);
+            const state = await read(!unavailable);
+            // A 304 avoids transferring and parsing a large pose project again.
+            // Still check the Timeline owner: it can change independently.
+            const reason = await validate(state === undefined ? snapshot() : state?.project);
             // Do not install over an edit made while the network read was in flight.
             if (pending || saving || recovering || failure) return;
             if (reason) {waitForProject(reason); return;}
             if (state && (state.revision > revision || unavailable)) {
                 const sameMedia = accept(state, true, id);
                 status(sameMedia ? 'Latest run loaded · locked curves and composed sections preserved' : 'Source video changed · new project loaded');
-            }
+            } else if (state?.revision === revision) acceptedTag = state[responseTag] || null;
         })();
         try {await refreshing;} finally {refreshing = null;}
     }

@@ -1,5 +1,7 @@
 # Streaming extraction performance
 
+For clip navigation and approval latency, see the [review loading audit](review-performance.md).
+
 The streaming node uses ComfyUI's SAM3D loader, model, crop preprocessing,
 mask conditioning and model memory manager. `batch_size` counts **person crops
 per forward**, so two ROIs with a batch of 32 normally produce 16 frames per

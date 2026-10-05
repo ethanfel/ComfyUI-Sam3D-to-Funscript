@@ -22,6 +22,8 @@ class FolderNodeTests(unittest.TestCase):
         review=importlib.import_module(self.node.__package__+'.sam3d_funscript.folder_review')
         self.preflight=patch.object(review,'preflight',return_value={'ok':True,'checks':[],'errors':[]}).start()
         self.store=FolderStore(self.base/'output'/'sam3d_funscript')
+        tag_jobs=importlib.import_module(self.node.__package__+'.sam3d_funscript.tag_jobs')
+        self.tag_enqueue=patch.object(tag_jobs.TagJobs,'enqueue').start()
         self.listing=self.store.prepare(str(self.videos));self.folder=self.listing['folder']
         self.addCleanup(patch.stopall)
         patch.object(self.node.folder_paths,'get_output_directory',return_value=str(self.base/'output'),create=True).start()
@@ -106,15 +108,25 @@ class FolderNodeTests(unittest.TestCase):
         self.assertEqual(result['ui']['s3f_folder_batch'][0]['completed'],['sub/b.mp4'])
 
     def test_persistent_queue_generates_a_draft_for_only_the_selected_clip(self):
+        from test_draft_quality import automatic_draft
         queue_module=importlib.import_module(self.node.__package__+'.sam3d_funscript.folder_queue')
         (self.videos/'a.mp4').rename(self.videos/'Neutral_civitai_123_original.mp4')
         queue=queue_module.FolderQueue(self.store.root)
         queue.change(self.folder,'add',{'items':[{'id':'123'}]})
         ticket=queue.start(self.folder)['ticket']
-        with patch.object(self.node.S3F_ProcessingTimeline,'run',side_effect=self.parent):
+        def generated(video,model,**kwargs):
+            result=self.parent(video,model,**kwargs)
+            result['result']=(automatic_draft(),result['result'][1])
+            return result
+        with patch.object(self.node.S3F_ProcessingTimeline,'run',side_effect=generated):
             result=self.run_node(operation='automatic',plan_json=json.dumps({'folder_queue':{'ticket':ticket}}))
         self.assertEqual(len(self.calls),1)
         self.assertEqual(queue.read(self.folder)['items'][0]['state'],'ready')
+        entry=self.store.scan(self.folder)['entries'][0]
+        self.assertEqual(entry['auto_quality']['level'],5)
+        self.assertIn('clean auto draft',entry['tags'],'The tag is ready before the first human review')
+        self.assertEqual(entry['review_pool'],'candidate')
+        self.tag_enqueue.assert_called_once_with(self.folder,entry['id'])
         self.assertNotIn('s3f_folder_entry',result['ui'])
         self.assertEqual(list(self.videos.rglob('*.funscript')),[])
 
@@ -123,10 +135,36 @@ class FolderNodeTests(unittest.TestCase):
         (self.videos/'a.funscript').write_text('{"actions":[{"at":0,"pos":17}]}')
         extra={'workflow':{'nodes':[{'id':9,'type':'S3F_FolderTimeline','properties':{'s3f_timeline_session':entry['timeline']}}]}}
         with patch.object(self.node.S3F_ProcessingTimeline,'run',side_effect=self.parent):
-            self.run_node(video_name='a.mp4',operation='automatic',extra_pnginfo=extra)
+            result=self.run_node(video_name='a.mp4',operation='automatic',extra_pnginfo=extra)
             with self.assertRaises(self.node.PlanConflict):self.run_node(video_name='sub/b.mp4',operation='automatic',extra_pnginfo=extra)
         self.assertEqual(len(self.calls),1)
         self.assertEqual((self.videos/'a.funscript').read_text(),'{"actions":[{"at":0,"pos":17}]}')
+        opened=result['ui']['s3f_folder_entry'][0]
+        self.assertEqual(opened['script_versions'],self.store.script_versions(self.videos/'a.mp4'))
+        editor=self.store.editors.read(entry['editor_session'])
+        editor['project']['scripts']['L0']['actions']=[{'at':0,'pos':63}]
+        saved=self.store.editors.save(entry['editor_session'],editor['project'],editor['revision'])
+        approved=self.store.approve(self.folder,entry['id'],saved['revision'],True,opened['script_versions'])
+        self.assertEqual(json.loads((self.videos/'a.funscript').read_text())['actions'][0]['pos'],63)
+        self.assertEqual(Path(approved['backups'][0]).read_text(),'{"actions":[{"at":0,"pos":17}]}')
+
+    def test_reprocessing_keeps_original_snapshot_when_sidecar_changes_during_run(self):
+        from sam3d_funscript.processing_store import PlanConflict
+        entry=self.listing['entries'][0];sidecar=self.videos/'a.funscript'
+        sidecar.write_text('{"actions":[{"at":0,"pos":17}]}')
+        expected=self.store.script_versions(self.videos/'a.mp4')
+        extra={'workflow':{'nodes':[{'id':9,'type':'S3F_FolderTimeline','properties':{'s3f_timeline_session':entry['timeline']}}]}}
+        def processing(*args,**kwargs):
+            sidecar.write_text('{"actions":[{"at":0,"pos":42}]}')
+            return self.parent(*args,**kwargs)
+        with patch.object(self.node.S3F_ProcessingTimeline,'run',side_effect=processing):
+            result=self.run_node(video_name='a.mp4',operation='automatic',extra_pnginfo=extra)
+        opened=result['ui']['s3f_folder_entry'][0]
+        self.assertEqual(opened['script_versions'],expected,'Processing must not silently accept a changed sidecar')
+        editor=self.store.editors.read(entry['editor_session'])
+        with self.assertRaises(PlanConflict):
+            self.store.approve(self.folder,entry['id'],editor['revision'],True,opened['script_versions'])
+        self.assertEqual(sidecar.read_text(),'{"actions":[{"at":0,"pos":42}]}')
 
     def test_bulk_runs_one_node_per_video_without_navigating_review(self):
         self.video('sub/c.mp4')

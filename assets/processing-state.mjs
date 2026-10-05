@@ -5,7 +5,7 @@ export function trackingConfiguration(r) {
     return {id:r.id,start_ms:r.start_ms,end_ms:r.end_ms,method:r.method||'sam3d',anchor:r.anchor||'pelvis',
         additional_anchors:r.additional_anchors||[],person:r.person??0,rois:r.rois||[[0,0,1,1]],isolate_subject:!!r.isolate_subject,
         smoothing_ms:r.smoothing_ms??30,settings:r.settings||{},mask_anchor:r.mask_anchor||null,
-        candidate_people:r.candidate_people||null,automatic:r.automatic||null};
+        candidate_people:r.candidate_people||null,automatic:r.automatic||null,image_motion:r.image_motion||null};
 }
 export function referenceConfiguration(r) {
     const ref=structuredClone(r.reference||{});delete ref.source_id;delete ref.auto_points;
@@ -17,7 +17,7 @@ export function trackingResultCurrent(region,entry,stabilization) {
     // null means an older result lacks enough metadata to establish freshness.
     if(!entry?.region)return null;
     if(canonical(trackingConfiguration(region))!==canonical(trackingConfiguration(entry.region)))return false;
-    const current=stabilization.filter(r=>r.enabled!==false&&overlapsRange(r,region.start_ms,region.end_ms));
+    const current=region.method==='image_motion'?[]:stabilization.filter(r=>r.enabled!==false&&overlapsRange(r,region.start_ms,region.end_ms));
     if(!Array.isArray(entry.stabilization_regions))return null;
     const signature=rows=>canonical(rows.map(referenceConfiguration).sort((a,b)=>a.id.localeCompare(b.id)));
     return signature(current)===signature(entry.stabilization_regions);

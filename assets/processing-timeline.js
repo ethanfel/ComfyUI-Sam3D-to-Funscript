@@ -9,9 +9,9 @@ import {frameClock} from "./frame-clock.mjs";
 import {referenceKeys,withReferenceKeys,addReferenceKey,putReferencePoint,removeReferencePoint,requireReferenceBackend} from "./reference-edit.mjs?v=orientation-1";
 import {timelineOutputURL,timelineRenderCatalog,timelineRenderCurrent,timelineRenderAt,timelineTrackingHealth,trackingFrame,trackingSummary,trackingReason,transformPixel} from "./video-preview.mjs?v=orientation-1";
 
-import {trackingResultCurrent,processingScope,planForScope,trackingSplits,flushSplitEditor} from "./processing-state.mjs?v=retained-splits-1";
+import {trackingResultCurrent,processingScope,planForScope,trackingSplits,flushSplitEditor} from "./processing-state.mjs?v=image-motion-1";
 import {timelineRestore,restoreCandidate} from "./timeline-restore.mjs?v=orientation-1";
-import {subjectEditor} from "./timeline-subject.mjs?v=subject-crop-1";
+import {subjectEditor,imageMotionEditor} from "./timeline-subject.mjs?v=motion-gaps-1";
 import {meshAnchorEditor} from './mesh-anchor.mjs?v=1';
 import {stabilizationSteps,orientationEditor} from './stabilization-steps.mjs?v=orientation-1';
 import {prefillReferenceKey,agreementText} from './reference-mask.mjs';
@@ -25,6 +25,8 @@ let savePromise = null, applyTask = null, applyPending = null, processPending = 
 let timelineDrag = null, sourceDrag = null, sourceMap = null, renderQueued = false, lastFrame = 0;
 let appliedPlan = null, pollTimer = null, loading = false, thumbTimer = null, thumbnailView = "", conflictingDraft = false;
 let frames = null, presentedTime = null, frameCuts = [];
+let stateTag = null;
+const editorVisible = () => !document.hidden && (window.parent.s3fFolderEditorVisible?.(window) ?? (!window.frameElement || !!window.frameElement.getClientRects().length));
 let requestedSeek = null, decodingSeek = null;
 let selectedCut = null, cutRangeReady = false;
 let cutEditPending = false;
@@ -112,7 +114,7 @@ const orientation=orientationEditor({$,context:()=>{
     orientation.cancel();$('orientationTool').value='review';$('previewVariant').value='original';pause();seek(frames.at(frames.ceil(selected().region.start_ms)+frame));
 },draw:drawSource});
 const meshEditor=meshAnchorEditor({$,context:()=>{
-    const r=selected()?.lane==='tracking'?selected().region:null;
+    const r=selected()?.lane==='tracking'&&selected().region.method!=='image_motion'?selected().region:null;
     return {region:r,clock:frames,first:r?frames.ceil(r.start_ms):0,frame:r?activeFrame()-frames.ceil(r.start_ms):0,
         frameCount:r?frames.ceil(r.end_ms)-frames.ceil(r.start_ms):0,busy:busy||!!startingOperation,
         stabilized:!!previewClip,editable:!$('regionSettingsPane').hidden&&!previewClip&&!previewLoading&&requestedSeek===null&&!video.seeking&&video.readyState>=2&&video.paused,
@@ -120,11 +122,17 @@ const meshEditor=meshAnchorEditor({$,context:()=>{
 },attempt,update:mask_anchor=>updateRegion({mask_anchor}),seekOriginal:frame=>{
     $('previewVariant').value='original';pause();seek(frames.at(frames.ceil(selected().region.start_ms)+frame));
 },draw:drawSource});
-const subject=subjectEditor({$,context:()=>({region:selected()?.lane==='tracking'?selected().region:null,visible:!$('regionSettingsPane').hidden,
+const subject=subjectEditor({$,context:()=>({region:selected()?.lane==='tracking'&&selected().region.method!=='image_motion'?selected().region:null,visible:!$('regionSettingsPane').hidden,
     busy:busy||!!startingOperation,stabilized:!!previewClip,editable:!previewClip&&!previewLoading&&requestedSeek===null&&!video.seeking&&video.readyState>=2&&video.paused,
     size:state?[state.info.width,state.info.height]:[1,1]}),update:updateRegion,attempt,draw:drawSource,prepareOriginal:()=>{
         const r=selected().region;$('previewVariant').value='original';$('meshAnchorTool').value='review';pause();
         seek(playhead>=r.start_ms&&playhead<r.end_ms?playhead:r.start_ms);
+    }});
+const imageMotion=imageMotionEditor({$,context:()=>({region:selected()?.lane==='tracking'?selected().region:null,
+    at:frames?frames.at(activeFrame()):0,busy:busy||!!startingOperation,stabilized:!!previewClip,
+    editable:!$('regionSettingsPane').hidden&&!previewClip&&!previewLoading&&requestedSeek===null&&!video.seeking&&video.readyState>=2&&video.paused}),
+    update:updateRegion,attempt,draw:drawSource,seek:at=>{pause();$('previewVariant').value='original';seek(at);},prepareOriginal:()=>{
+        subject.cancel();meshEditor.cancel();$('personZoom').checked=false;$('previewVariant').value='original';pause();seek(playhead);
     }});
 timelineRestore({$,context:()=>({info:state.info,clock:frames,plan}),fail,restore:async candidate=>{
     if(busy||startingOperation)throw new Error('Finish or cancel processing before restoring a plan.');
@@ -139,7 +147,7 @@ function status(text) { $("status").textContent = text; }
 function fail(error) { $("error").textContent = error.message || String(error); $("error").hidden = false; }
 function clearError() { $("error").hidden = true; $("error").textContent = ""; }
 function reviewTools(){
-    meshEditor.cancel();maskSteps.cancel();orientation.cancel();subject.cancel();sourceDrag=null;
+    meshEditor.cancel();maskSteps.cancel();orientation.cancel();subject.cancel();imageMotion.cancel();sourceDrag=null;
     $('orientationTool').value='review';$('meshAnchorTool').value='review';$('maskTool').value='review';$('referenceMode').value='review';
 }
 function showInspectorTab(kind) {
@@ -189,7 +197,7 @@ function updateRegion(patch) {
     const before = selected();
     if (!before) return;
     const changedBounds=['start_ms','end_ms'].some(k=>patch[k]!==undefined&&patch[k]!==before.region[k]);
-    if(before.region.automatic&&('anchor' in patch||'person' in patch))patch={...patch,automatic:{...before.region.automatic,suggest:false}};
+    if(before.region.automatic&&patch.method!=='image_motion'&&('anchor' in patch||'person' in patch))patch={...patch,automatic:{...before.region.automatic,suggest:false}};
     if(before.region.automatic&&patch.anchor&&patch.anchor!==before.region.anchor&&patch.additional_anchors===undefined)patch.additional_anchors=[...new Set([before.region.anchor,...(before.region.additional_anchors||[])])].filter(a=>a!==patch.anchor&&a!=='mask_anchor');
     if(before.region.automatic&&patch.rois)patch={...patch,candidate_people:patch.rois.map((_,i)=>i),automatic:{...(patch.automatic||before.region.automatic),review:[],people:[]}};
     const next=changeRegion(plan,before.region.id,patch,state.info,frames);
@@ -372,7 +380,7 @@ function drawSource() {
     if (!state || !frames) return;
     const editVisible=!$('regionSettingsPane').hidden;
     const tool=editVisible?$('referenceMode').value:'review';
-    $('previewTool').textContent=editVisible&&selected()?.lane==='tracking'&&$('subjectTool').value!=='review'?'Draw person region':editVisible&&selected()?.lane==='tracking'&&$('meshAnchorTool').value!=='review'&&selected().region.anchor==='mask_anchor'?`${$('meshAnchorTool').value} anchor patch`:
+    $('previewTool').textContent=editVisible&&selected()?.region.method==='image_motion'&&$('imageMotionTool').value!=='review'?'Mark image motion':editVisible&&selected()?.lane==='tracking'&&$('subjectTool').value!=='review'?'Draw person region':editVisible&&selected()?.lane==='tracking'&&$('meshAnchorTool').value!=='review'&&selected().region.anchor==='mask_anchor'?`${$('meshAnchorTool').value} anchor patch`:
         editVisible&&selected()?.lane==='stabilization'&&!$('maskStep').hidden&&$('maskTool').value!=='review'?`${$('maskTool').value} stabilization mask`:
         tool==='points'?'Place numbered points':tool==='crop'?'Draw reference crop':'Review';
     renderAnchorPreviewControls();
@@ -389,7 +397,7 @@ function drawSource() {
     sourceMap = {crop,scale,ox,oy};
     if (video.readyState >= 2) ctx.drawImage(video,...crop,ox,oy,crop[2]*scale,crop[3]*scale);
     maskSteps.overlay(ctx,sourceMap,w,h);orientation.overlay(ctx,sourceMap);
-    meshEditor.overlay(ctx,sourceMap,w,h);subject.overlay(ctx,sourceMap);
+    meshEditor.overlay(ctx,sourceMap,w,h);subject.overlay(ctx,sourceMap);imageMotion.overlay(ctx,sourceMap);
     const point = p => [ox+(p[0]-crop[0])*scale, oy+(p[1]-crop[1])*scale];
     if(reference?.transform_mode==='orientation')$('previewStatus').textContent='Head orientation · '+$('orientationStatus').textContent;
     else if (reference) {
@@ -675,8 +683,8 @@ function drawOverview() {
     ctx.strokeStyle="#fff";ctx.beginPath();ctx.moveTo((playhead-low)/d*w,0);ctx.lineTo((playhead-low)/d*w,h);ctx.stroke();
 }
 function renderInspector() {
-    const found=selected();$("regionForm").hidden=!found;$("noRegion").hidden=!!found;$("regionKind").textContent=found?found.lane==="tracking"?"SAM3D tracking":found.region.reference.transform_mode==='orientation'?"Head orientation":"CoTracker3 stabilization":"";
-    meshEditor.render();
+    const found=selected();$("regionForm").hidden=!found;$("noRegion").hidden=!!found;$("regionKind").textContent=found?found.lane==="tracking"?(found.region.method==='image_motion'?"Image motion":"SAM3D tracking"):found.region.reference.transform_mode==='orientation'?"Head orientation":"CoTracker3 stabilization":"";
+    meshEditor.render();imageMotion.render();
     if(!found)return;
     const {region,lane}=found, disabled=busy||!!startingOperation||!!region.locked;
     $("backToStabilization").hidden=lane!=="tracking"||!regionById(plan,anchorOrigin);
@@ -693,7 +701,7 @@ function renderInspector() {
     else Object.assign(values,{crop:JSON.stringify(region.reference.crop_xywh),trackingMode:region.reference.tracking_mode||'online',transformMode:region.reference.transform_mode||'translation'});
     for(const [id,value] of Object.entries(values))if(document.activeElement!==$(id))$(id).value=value;
     $("regionEnabled").checked=region.enabled!==false;$("regionLock").textContent=region.locked?"Unlock":"Lock";$("lockNotice").hidden=!region.locked;
-    $("trackingSettings").hidden=lane!=="tracking";$("stabilizationSettings").hidden=lane!=="stabilization";
+    $("trackingSettings").hidden=lane!=="tracking"||region.method==='image_motion';$("stabilizationSettings").hidden=lane!=="stabilization";
     for(const control of $("regionForm").querySelectorAll("input,textarea,select,button"))control.disabled=disabled;
     for(const id of ["regionLock","regionRange","referenceFirst","cropZoom","referenceKeyframes"])$(id).disabled=busy;
     $("split").disabled=disabled||playhead<=region.start_ms+1||playhead>=region.end_ms-1;
@@ -717,7 +725,7 @@ function renderInspector() {
             extra.checked=(region.additional_anchors||[]).includes(row.dataset.anchor);extra.disabled=disabled||main;
         }
         filterDetailedAnchors();
-        meshEditor.render();subject.render();
+        meshEditor.render();subject.render();imageMotion.render();
     }
     // Hidden inputs still participate in native form validation. Settings from
     // the previously selected lane must not prevent applying this region.
@@ -848,6 +856,7 @@ function referenceEditable() {
 }
 $("sourceCanvas").onpointerdown=event=>{
     if(event.button!==0)return;
+    if(imageMotion.down(sourcePosition(event))){$("sourceCanvas").setPointerCapture(event.pointerId);event.preventDefault();return;}
     if(subject.down(sourcePosition(event))){$("sourceCanvas").setPointerCapture(event.pointerId);event.preventDefault();return;}
     if(meshEditor.pointerDown(sourcePosition(event))){$("sourceCanvas").setPointerCapture(event.pointerId);event.preventDefault();return;}
     if(!referenceEditable())return;
@@ -859,14 +868,14 @@ $("sourceCanvas").onpointerdown=event=>{
         updateRegion({reference:putReferencePoint(region.reference,frame,slot,p)});
     });
 };
-$("sourceCanvas").onpointermove=event=>{if(subject.move(sourcePosition(event))||meshEditor.pointerMove(sourcePosition(event))||orientation.pointerMove(sourcePosition(event))||maskSteps.pointerMove(sourcePosition(event)))return;if(sourceDrag){const p=sourcePosition(event);if(p)sourceDrag.end=p;drawSource();}};
+$("sourceCanvas").onpointermove=event=>{if(imageMotion.move(sourcePosition(event))||subject.move(sourcePosition(event))||meshEditor.pointerMove(sourcePosition(event))||orientation.pointerMove(sourcePosition(event))||maskSteps.pointerMove(sourcePosition(event)))return;if(sourceDrag){const p=sourcePosition(event);if(p)sourceDrag.end=p;drawSource();}};
 $("sourceCanvas").onpointerup=()=>{
-    if(subject.up()||meshEditor.pointerUp()||orientation.pointerUp()||maskSteps.pointerUp())return;
+    if(imageMotion.up()||subject.up()||meshEditor.pointerUp()||orientation.pointerUp()||maskSteps.pointerUp())return;
     if(!sourceDrag)return;const {start:a,end:b}=sourceDrag;sourceDrag=null;
     const crop=[Math.floor(Math.min(a[0],b[0])),Math.floor(Math.min(a[1],b[1])),Math.round(Math.abs(a[0]-b[0])),Math.round(Math.abs(a[1]-b[1]))];
     if(crop[2]>=2&&crop[3]>=2)attempt(()=>{const reference=clone(selected().region.reference);reference.crop_xywh=crop;updateRegion({reference});});else drawSource();
 };
-$("sourceCanvas").onpointercancel=()=>{meshEditor.cancel();maskSteps.cancel();orientation.cancel();subject.cancel();sourceDrag=null;drawSource();};
+$("sourceCanvas").onpointercancel=()=>{meshEditor.cancel();maskSteps.cancel();orientation.cancel();subject.cancel();imageMotion.cancel();sourceDrag=null;drawSource();};
 $("sourceCanvas").oncontextmenu=event=>{
     if($("referenceMode").value!=="points"||!referenceEditable())return;event.preventDefault();const p=sourcePosition(event);if(!p)return;
     const region=selected().region,reference=region.reference,key=referenceKeys(reference).find(k=>k.frame===activeFrame()-frames.ceil(region.start_ms));let best=-1,distance=12/sourceMap.scale;
@@ -1100,6 +1109,10 @@ async function save() {
             if(capabilities.tracking_splits!==1)throw new Error('Restart ComfyUI after processing finishes to retain detections when splitting. Your split is kept as an unapplied draft.');
             await flushSplitEditor(state.editor_session);
         }
+        if(sent.tracking.some(r=>r.method==='image_motion')){
+            const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
+            if(capabilities.image_motion!==1)throw new Error('Restart ComfyUI to enable image motion, then Apply again. Your marks are kept.');
+        }
         if(sent.tracking.some(r=>r.isolate_subject)){
             const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
             if(capabilities.subject_crop!==1)throw new Error('Restart ComfyUI to enable person crops, then Apply again. Your edits are kept.');
@@ -1326,6 +1339,7 @@ window.addEventListener("message",async event=>{
     else status(data.state==="queued"?"Processing queued in ComfyUI":processPending.operation==="detect_cuts"?"Scanning hard cuts…":"Processing regions…");
 });
 async function loadState(next, force = false) {
+    stateTag=null;
     const first=!state,changedSource=state&&state.info.source_id!==next.info.source_id;
     if(!first&&dirty&&!force&&(conflictingDraft||!equal(next.plan,savedPlan)||changedSource)){pendingState=next;$("reload").hidden=false;status("A newer plan is available · your current edits are kept");state={...state,report:next.report,project:next.project};renderReport();return;}
     if(first||changedSource||!frames){
@@ -1351,10 +1365,20 @@ async function loadState(next, force = false) {
     if(!busy)status(dirty?"Unapplied edits":"Plan loaded · select regions to configure processing");
     renderUnits();render();scheduleThumbs();document.querySelector("main").inert=false;void refreshRenderedClips();
 }
-window.s3fTimelineLoad=async()=>{
-    if(loading)return;loading=true;
-    try{const next=await jsonResponse(await fetch(api,{cache:"no-store"}));await loadState(next);}finally{loading=false;}
+window.s3fTimelineLoad=()=>{
+    if(loading)return loading;
+    loading=(async()=>{
+        const response=await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(120000),...(stateTag?{headers:{'If-None-Match':stateTag}}:{})});
+        if(response.status===304&&stateTag)return false;
+        const next=await jsonResponse(response);
+        if(state&&equal(next,state)){stateTag=response.headers.get('ETag');return false;}
+        await loadState(next);
+        if(state===next)stateTag=response.headers.get('ETag');
+        return true;
+    })().finally(()=>{loading=false;});
+    return loading;
 };
+window.addEventListener('s3f-editor-visible',()=>{if(!prefetching())void window.s3fTimelineLoad().catch(fail);});
 window.s3fReconnect=async({hostChanged=false}={})=>{
     if(hostChanged){
         appliedPlan=null;
@@ -1393,7 +1417,8 @@ async function initialize() {
         if(!regionById(plan,activeId))activeId=plan.selected_ids?.[0]||plan.tracking[0]?.id||null;
         draft();status(conflictingDraft?"Recovered older draft · download it before loading the latest plan":"Recovered unsaved edits from this browser · Apply to node to keep them");feedback("pending","Recovered unapplied edits");render();
     }
-    pollTimer=setInterval(async()=>{if(prefetching()||document.hidden||savePromise||applyPending||loading)return;try{const next=await jsonResponse(await fetch(api,{cache:"no-store"}));if(next.revision!==revision||!equal(next.report,state.report)||next.project!==state.project||!equal(next.scene_cuts,state.scene_cuts))await loadState(next);else await refreshRenderedClips();}catch(_){/* Explicit Apply/Process surfaces connection failures without interrupting edits. */}},4000);
+    let polling=false;
+    pollTimer=setInterval(async()=>{if(prefetching()||!editorVisible()||polling||savePromise||applyPending||loading)return;polling=true;try{if(!await window.s3fTimelineLoad())await refreshRenderedClips();}catch(_){/* Explicit Apply/Process surfaces connection failures without interrupting edits. */}finally{polling=false;}},4000);
 }
 initialize().catch(error=>{fail(error);status("Timeline could not load");window.s3fTimelineStartupFailed?.(error);}).finally(()=>{
     window.s3fEditorReady=true;

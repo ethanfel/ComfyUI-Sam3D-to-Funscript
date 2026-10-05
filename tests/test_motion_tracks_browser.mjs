@@ -7,7 +7,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
 import {copyTrackToMain,trackProject} from '../assets/timeline.mjs';
-import {evaluate as curveValue,fitComponentAxis,rebuildAxis} from '../assets/curve.mjs';
+import {evaluate as curveValue,fitComponentAxis,rebuildAxis,clampActions} from '../assets/curve.mjs';
 
 const root=path.resolve('.'),temp=fs.mkdtempSync(path.join(os.tmpdir(),'s3f-motion-tracks-'));
 const output=path.resolve(process.argv[2]||'development/motion-tracks-browser');fs.mkdirSync(output,{recursive:true});
@@ -37,6 +37,17 @@ for script in project['scripts'].values(): script['actions'].append({'at':60000,
 project['timeline'].update(active='track_0',selection_track='track_0',selection_lane='track_0',selection=[36411,46165])
 target=Path(sys.argv[1]);(target/'project.json').write_text(json.dumps(project))
 (target/'standalone.html').write_text(standalone_html())
+from test_image_motion import fixture as image_fixture, region as image_region
+from sam3d_funscript.reference import source_info
+from sam3d_funscript.processing_timeline import run_timeline
+video=target/'image.mkv';image_fixture(video);info=source_info(video)
+image,_=run_timeline(info,{'tracking':[image_region(info)]},target/'image-cache','no-model')
+(target/'image-project.json').write_text(json.dumps(image))
+r=image_region(info)
+split,_=run_timeline(info,{'tracking':[{**r,'end_ms':1480},{**r,'id':'right','start_ms':1480}]},target/'split-image-cache','no-model')
+for source in split['timeline']['sources']:source['data']['metadata']['duration_ms']=3000  # Older extraction metadata.
+(target/'split-image-project.json').write_text(json.dumps(split))
+
 `,temp],{cwd:root,encoding:'utf8'});assert.equal(generated.status,0,generated.stderr);
 const editorId='a'.repeat(32),timelineId='b'.repeat(32);
 let draft={revision:1,output:'fixture',project:JSON.parse(fs.readFileSync(temp+'/project.json'))};
@@ -671,5 +682,188 @@ try{
     await until(()=>evaluate('document.querySelector("#device-prefetch-test").contentDocument.querySelector("#device").value==="handy2"'),'preloaded preview follows latest device');
     await evaluate('document.querySelector("#device-prefetch-test").remove()');
     checks.push('Device choice saves without curve edits and survives next clip, reload, and already-loaded previews');
+    draft={revision:draft.revision+1,output:'fixture',project:JSON.parse(fs.readFileSync(temp+'/image-project.json'))};
+    timeline.info.source=structuredClone(draft.project.metadata.source);
+    timeline.info.source_id=draft.project.metadata.processing_timeline.plan.source_id;
+    await call('Page.navigate',{url:pageURL});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===1'),'image motion project opens').catch(async error=>{console.error(JSON.stringify({errors,status:await evaluate('document.body.innerText.slice(-3000)')}));throw error;});
+    await click('#tracks .track .track-select');
+    assert.equal(await evaluate('document.querySelector("#unit").textContent'),'image fraction');
+    assert.equal(await evaluate('document.querySelector("#component").selectedOptions[0].textContent'),'Image measurement');
+    assert.equal(await evaluate('document.querySelector("#autoFit").hidden'),true);
+    assert.equal(await evaluate('document.querySelector("#fitSelection").hidden'),true);
+    assert.equal(await evaluate('Number(document.querySelector("#center").value)'),50,'Image extraction starts at Center 50');
+    const imageScripts=structuredClone(draft.project.scripts);
+    await click('#invert');await flush();
+    assert.deepEqual(draft.project.scripts,imageScripts,'source calibration keeps authored Main');
+    checks.push('Image-motion source opens, has correct units, hides 3D fitting, and can be edited independently of Main');
+    draft={revision:draft.revision+1,output:'fixture',project:JSON.parse(fs.readFileSync(temp+'/split-image-project.json'))};
+    const splitMain=structuredClone(draft.project.scripts);
+    await call('Page.navigate',{url:pageURL});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'split image motion opens');
+    await select('#sectionTrack','track_0');await click('#tracks .section-current .select-track-range');await flush();
+    assert.deepEqual(await range(),[0,1480],'First split stops at its region boundary despite old full-duration metadata');
+    assert.equal(await evaluate('Number(document.querySelector("#center").value)'),50);
+    await evaluate('document.querySelector("#range").value="0.1"');await click('#rebuild');await flush();
+    assert.equal(draft.project.timeline.tracks[0].settings.center,50);
+    assert.ok(draft.project.timeline.tracks[0].script.actions.every(a=>a.at<=1480),'Regeneration stays inside the source region');
+    await select('#sectionTrack','track_1');await click('#tracks .section-current .select-track-range');await flush();
+    assert.deepEqual(await range(),[1480,3000],'Next split is a separate source section');
+    assert.deepEqual(draft.project.scripts,splitMain,'Editing a split source preserves Main');
+    checks.push('Image Center starts at 50; split boundaries survive legacy metadata, gain edits and regeneration without changing Main');
+    // Uneven, drifting strokes on the second image-motion section. Exercise
+    // the same saved-draft path as a tracked source, without inference or media.
+    const drifting=draft.project.timeline.tracks[1];drifting.edited=true;
+    drifting.script.actions=Array.from({length:153},(_,i)=>({at:1480+i*10,pos:Math.round(70-i*.3+(20-i*.08)*Math.sin(i*Math.PI/10))}));
+    drifting.curve_actions=structuredClone(drifting.script.actions);
+    draft.revision++;await evaluate('window.s3fUpdate()');await select('#sectionTrack',drifting.id);
+    await click('#tracks .section-current .select-track-range');await flush();
+    const normalizationBefore=structuredClone(draft.project);
+    await evaluate('document.querySelector("#normalizationPanel").open=true');await select('#normalizationScope','whole');
+    await click('#previewNormalization');await flush();assert.deepEqual(draft.project,normalizationBefore,'normalization preview never saves edits');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false);
+    await click('#cancelNormalization');await flush();assert.deepEqual(draft.project,normalizationBefore);
+    await click('#previewNormalization');await select('#normalizationStrength','50');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),true,'strength changes discard stale preview');
+    await select('#normalizationStrength','100');await click('#previewNormalization');await click('#tracks .section-current .track-lock');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),true,'normalization respects source locks');
+    await click('#tracks .section-current .track-lock');await click('#previewNormalization');await click('#applyNormalization');await flush();
+    const normalized=draft.project.timeline.tracks[1].script.actions;
+    assert.deepEqual(normalized.map(p=>p.at),drifting.script.actions.map(p=>p.at),'stroke timing is unchanged');
+    assert.ok(normalized.filter(p=>p.pos===100).length>=6&&normalized.filter(p=>p.pos===0).length>=6,'drifting highs and lows are leveled');
+    assert.deepEqual(draft.project.scripts,normalizationBefore.scripts,'source normalization keeps Main untouched');
+    assert.deepEqual(draft.project.timeline.tracks[0],normalizationBefore.timeline.tracks[0]);
+    await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[1].script,normalizationBefore.timeline.tracks[1].script);
+    await select('#normalizationScope','selection');await select('#selectionStart','1.735');await select('#selectionEnd','2.745');
+    await click('#previewNormalization');await click('#applyNormalization');await flush();
+    assert.deepEqual(draft.project.timeline.tracks[1].script.actions.filter(p=>p.at<=1740||p.at>=2740),drifting.script.actions.filter(p=>p.at<=1740||p.at>=2740));
+    await click('#undo');await flush();
+    checks.push('Stroke normalization preview/cancel, strength invalidation, locks, range boundaries and exact Undo; timing, Main and other sources preserved');
+    await select('#normalizationScope','whole');await click('#previewNormalization');await select('#normalizationMode','drift');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),true,'changing modes discards the old preview');
+    assert.equal(await evaluate('document.querySelector("#normalizationLow").parentElement.hidden&&document.querySelector("#normalizationHigh").parentElement.hidden'),true);
+    assert.equal(await evaluate('document.querySelector("#previewNormalization").textContent'),'Preview drift removal');
+    await click('#previewNormalization');await flush();const driftBefore=structuredClone(draft.project);
+    assert.deepEqual(driftBefore.timeline.tracks[1].script,normalizationBefore.timeline.tracks[1].script);
+    await click('#cancelNormalization');await flush();assert.deepEqual(draft.project,driftBefore);
+    await click('#previewNormalization');await click('#tracks .section-current .track-lock');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),true,'drift removal respects locks');
+    await click('#tracks .section-current .track-lock');await click('#previewNormalization');await click('#applyNormalization');await flush();
+    const driftRemoved=structuredClone(draft.project.timeline.tracks[1].script.actions);
+    assert.deepEqual(driftRemoved.map(p=>p.at),drifting.script.actions.map(p=>p.at));
+    assert.ok(driftRemoved.some((p,i)=>p.pos!==drifting.script.actions[i].pos));
+    assert.ok(driftRemoved.every(p=>p.pos>0&&p.pos<100),'drift removal keeps local stroke sizes instead of filling 0–100');
+    assert.deepEqual(draft.project.scripts,driftBefore.scripts);
+    assert.deepEqual(draft.project.timeline.tracks[0],driftBefore.timeline.tracks[0]);
+    await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[1].script,driftBefore.timeline.tracks[1].script);
+    await select('#normalizationMode','level');
+    assert.equal(await evaluate('document.querySelector("#normalizationLow").parentElement.hidden'),false);
+    checks.push('Remove slow drift: mode invalidation, amplitude-preserving preview/apply, hidden height controls, cancel, locks and Undo; Main and other sources preserved');
+    // The bundled offline editor must include the helper and save its result.
+    const normalizationDownloads=temp+'/normalization-downloads';fs.mkdirSync(normalizationDownloads);
+    await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:normalizationDownloads});await click('#save');
+    await until(()=>fs.readdirSync(normalizationDownloads).some(n=>n.endsWith('.zip')),'normalization offline ZIP');
+    const normalizationFiles=unzip(normalizationDownloads+'/'+fs.readdirSync(normalizationDownloads).find(n=>n.endsWith('.zip')));
+    fs.writeFileSync(temp+'/offline.html',normalizationFiles['viewer.html']);
+    await call('Page.navigate',{url:base+'/offline.html'});await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'normalization offline editor');
+    await select('#sectionTrack',drifting.id);await click('#tracks .section-current .select-track-range');
+    await evaluate('document.querySelector("#normalizationPanel").open=true');await select('#normalizationScope','whole');await click('#previewNormalization');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'normalization works offline');
+    await evaluate('document.querySelector("#normalizationPanel").scrollIntoView({block:"start"})');
+    fs.writeFileSync(output+'/normalize-strokes-preview.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    await call('Emulation.setDeviceMetricsOverride',{width:560,height:1100,deviceScaleFactor:1,mobile:false});
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true,'normalization controls fit narrow screens');
+    fs.writeFileSync(output+'/normalize-strokes-narrow.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    await click('#applyNormalization');
+    const normalizedDownloads=temp+'/normalized-downloads';fs.mkdirSync(normalizedDownloads);
+    await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:normalizedDownloads});await click('#save');
+    await until(()=>fs.readdirSync(normalizedDownloads).some(n=>n.endsWith('.zip')),'normalized offline export');
+    const normalizedFiles=unzip(normalizedDownloads+'/'+fs.readdirSync(normalizedDownloads).find(n=>n.endsWith('.zip')));
+    const normalizedProject=JSON.parse(normalizedFiles['project.json']);
+    assert.deepEqual(normalizedProject.timeline.tracks[1].script.actions,normalized);
+    assert.deepEqual(normalizedProject.scripts,normalizationBefore.scripts);
+    await click('#undo');await click('#tracks .section-current .copy-selection');await click('#selectMain');await click('#previewNormalization');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'Main can also be normalized');
+    await click('#applyNormalization');await click('#undo');
+    checks.push('Offline normalization preview, apply and export; compact source row, Main, Undo and narrow layout');
+    await select('#sectionTrack',drifting.id);await select('#normalizationMode','drift');await click('#previewNormalization');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'drift removal works offline');
+    await evaluate('document.querySelector("#normalizationPanel").scrollIntoView({block:"center"})');
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
+    fs.writeFileSync(output+'/remove-drift-narrow.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    await call('Emulation.setDeviceMetricsOverride',{width:1500,height:1000,deviceScaleFactor:1,mobile:false});
+    await evaluate('document.querySelector("#sectionControls").scrollIntoView({block:"start"})');
+    fs.writeFileSync(output+'/remove-drift-preview.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    await click('#applyNormalization');
+    const driftDownloads=temp+'/drift-downloads';fs.mkdirSync(driftDownloads);
+    await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:driftDownloads});await click('#save');
+    await until(()=>fs.readdirSync(driftDownloads).some(n=>n.endsWith('.zip')),'drift removal offline export');
+    const driftFiles=unzip(driftDownloads+'/'+fs.readdirSync(driftDownloads).find(n=>n.endsWith('.zip')));
+    assert.deepEqual(JSON.parse(driftFiles['project.json']).timeline.tracks[1].script.actions,driftRemoved);
+    await click('#undo');
+    checks.push('Offline drift removal preview, Apply, Undo and exported curve match the online editor; source controls fit desktop and narrow layouts');
+    // Gain must retain editable detail even when the output is flat at a rail.
+    await call('Page.navigate',{url:pageURL});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'overflow online editor');
+    await select('#sectionTrack','track_1');await click('#tracks .section-current .select-track-range');
+    await evaluate('document.querySelector("#range").value="0.02"');await click('#rebuild');await flush();
+    const gained=structuredClone(draft.project.timeline.tracks[1]);
+    assert.ok(gained.curve_actions.some(p=>p.pos<0||p.pos>100),'gain preserves out-of-bounds measurements');
+    assert.ok(gained.script.actions.every(p=>p.pos>=0&&p.pos<=100));
+    assert.deepEqual(gained.script.actions,clampActions(gained.curve_actions));
+    assert.equal(await evaluate('document.querySelector("#sourceOverflowHint").hidden'),false);
+    await call('Page.navigate',{url:pageURL});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'overflow saved reload');
+    await select('#sectionTrack','track_1');await click('#tracks .section-current .select-track-range');await flush();
+    assert.deepEqual(draft.project.timeline.tracks[1].curve_actions,gained.curve_actions);
+    const overflowTrack=draft.project.timeline.tracks[1];
+    overflowTrack.curve_actions=Array.from({length:153},(_,i)=>({at:1480+i*10,pos:Math.round(110+30*Math.sin(i*Math.PI/10))}));
+    overflowTrack.script.actions=clampActions(overflowTrack.curve_actions);overflowTrack.edited=true;
+    draft.revision++;await evaluate('window.s3fUpdate()');await select('#sectionTrack','track_1');
+    await click('#tracks .section-current .select-track-range');await flush();
+    const overflowBefore=structuredClone(draft.project),fullCurve=overflowBefore.timeline.tracks[1].curve_actions;
+    await evaluate('document.querySelector("#normalizationPanel").open=true');
+    await select('#normalizationScope','whole');await select('#normalizationMode','drift');await click('#previewNormalization');await flush();
+    assert.deepEqual(draft.project,overflowBefore,'overflow preview is non-destructive');
+    await evaluate('document.querySelector("#sectionControls").scrollIntoView({block:"start"})');
+    fs.writeFileSync(output+'/source-overflow-preview.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    await click('#applyNormalization');await flush();
+    const recentered=draft.project.timeline.tracks[1].curve_actions;
+    assert.ok(curveValue(recentered,1930)>curveValue(recentered,1900),'the peak above 100 is still rounded after drift removal');
+    assert.equal(curveValue(overflowBefore.timeline.tracks[1].script.actions,1930),100);
+    assert.deepEqual(draft.project.scripts,overflowBefore.scripts);
+    await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[1],overflowBefore.timeline.tracks[1]);
+    await click('#tracks .section-current .copy-selection');await flush();
+    assert.deepEqual(draft.project.timeline.tracks[1].curve_actions,fullCurve,'copying cannot truncate the source');
+    assert.ok(draft.project.scripts.L0.actions.every(p=>p.pos>=0&&p.pos<=100));
+    assert.equal(curveValue(draft.project.scripts.L0.actions,1930),100,'Main holds flat on the rail');
+    await click('#undo');await flush();
+    // Both visible sections share the expanded -50–150 ruler (first source dips to -10).
+    await click('#editPoints');await select('#zoom','0');
+    await evaluate(`(()=>{const c=document.querySelector('#sectionCurve'),r=c.getBoundingClientRect(),v=document.querySelector('#viewRange').dataset;
+        c.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0,clientX:r.left+42+(2215-Number(v.start))/(Number(v.end)-Number(v.start))*(r.width-54),clientY:r.top+r.height-25-180/200*(r.height-40)}));})()`);
+    await flush();
+    const addedOverflow=draft.project.timeline.tracks[1].curve_actions.filter(p=>!fullCurve.some(q=>p.at===q.at));
+    assert.ok(addedOverflow.some(p=>Math.abs(p.at-2215)<=3&&Math.abs(p.pos-130)<=1),`source points remain editable above 100: ${JSON.stringify({addedOverflow,active:draft.project.timeline.active,edit:await evaluate('document.querySelector("#editPoints").checked'),status:await evaluate('document.querySelector("#status").textContent')})}`);
+    await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[1].curve_actions,fullCurve);
+    await click('#editPoints');
+    const overflowDownloads=temp+'/overflow-downloads';fs.mkdirSync(overflowDownloads);
+    await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:overflowDownloads});await click('#save');
+    await until(()=>fs.readdirSync(overflowDownloads).some(n=>n.endsWith('.zip')),'overflow ZIP');
+    const overflowFiles=unzip(overflowDownloads+'/'+fs.readdirSync(overflowDownloads).find(n=>n.endsWith('.zip')));
+    assert.deepEqual(JSON.parse(overflowFiles['project.json']).timeline.tracks[1].curve_actions,fullCurve);
+    for(const [name,file] of Object.entries(overflowFiles))if(name.endsWith('.funscript'))assert.ok(JSON.parse(file).actions.every(p=>p.pos>=0&&p.pos<=100));
+    fs.writeFileSync(temp+'/offline.html',overflowFiles['viewer.html']);await call('Page.navigate',{url:base+'/offline.html'});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'overflow offline editor');
+    await select('#sectionTrack','track_1');await click('#tracks .section-current .select-track-range');
+    assert.equal(await evaluate('document.querySelector("#sourceOverflowHint").hidden'),false);
+    await evaluate('document.querySelector("#normalizationPanel").open=true');await select('#normalizationMode','drift');await select('#normalizationScope','whole');await click('#previewNormalization');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false);
+    await click('#applyNormalization');await click('#undo');
+    await call('Emulation.setDeviceMetricsOverride',{width:560,height:1100,deviceScaleFactor:1,mobile:false});
+    await evaluate('document.querySelector("#sectionControls").scrollIntoView({block:"start"})');
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
+    fs.writeFileSync(output+'/source-overflow-narrow.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    checks.push('Unclipped gain, saved reload, expanded source ruler and point edits, rounded drift removal, exact Undo, bounded Main copying and funscripts, offline preservation and narrow layout');
     assert.deepEqual(errors,[]);fs.writeFileSync(output+'/report.json',JSON.stringify({checks,errors},null,2));console.log(JSON.stringify({checks,errors},null,2));
 }finally{ws?.close();chrome.kill('SIGTERM');await new Promise(r=>server.close(r));}

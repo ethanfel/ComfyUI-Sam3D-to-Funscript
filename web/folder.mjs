@@ -22,6 +22,9 @@ export function adoptFolder(node,win){
 }
 export function detachFolder(node,win){if(windows.get(node)===win)windows.delete(node);}
 export function updateFolderNode(node,folder,entry){
+    const previous=node.properties.s3f_folder_entry;
+    if(entry&&node.properties.s3f_folder===folder&&previous?.id===entry.id&&previous.timeline===entry.timeline&&previous.editor_session===entry.editor_session&&entry.script_versions===undefined&&previous.script_versions!==undefined)
+        entry={...entry,script_versions:previous.script_versions};
     if(node.properties.s3f_folder_entry?.id!==entry?.id)releaseWorkspaceNode(node);
     node.properties.s3f_folder=folder;node.properties.s3f_folder_entry=entry;
     node.properties.s3f_timeline_ready=!!entry;
@@ -73,7 +76,7 @@ export function setupFolder(jobs){
                 const currentId=node.properties.s3f_folder_entry?.id;
                 const listing=currentId?await responseJSON(await api.fetchApi(`/sam3d_funscript/folders/${data.folder}?${new URLSearchParams({clip:currentId})}`,{cache:'no-store',signal:signal(15000)})):null;
                 const active=listing?.entries.find(e=>e.id===currentId)?.processing;
-                if(active&&data.action!=='open'&&data.action!=='preset')throw new Error('This clip is processing. Open another completed clip to review it.');
+                if(active&&data.action!=='open'&&data.action!=='preset'&&!(data.action==='civitai_category'&&data.clip!==currentId))throw new Error('This clip is processing. Open another completed clip to review it.');
                 if(!active)await flushWorkspaceNode(node,{signal:signal(45000)});
             }
             if(data.action==='bulk'||data.action==='queue_start'){
@@ -112,25 +115,25 @@ export function setupFolder(jobs){
                 ).finally(()=>{if(jobs.get(node)===job)jobs.delete(node);});
                 reply({result:{started:true}});return;
             }
-            if(!['open','approve','civitai_approve','civitai_reject','ignore','review','review_audio_sync','lease','issues','preset','preflight','pause','versions','version','save_version','restore_version','rate_version','intensity','h3_exclude_page','h3_exclude_panel','h3_confidence','h3_save_draft','h3_restore_draft'].includes(data.action))throw new Error('Unknown folder action');
+            if(!['open','approve','civitai_approve','civitai_reject','civitai_category','ignore','review','review_audio_sync','lease','issues','preset','preflight','pause','versions','version','save_version','restore_version','rate_version','intensity','h3_exclude_page','h3_exclude_panel','h3_confidence','h3_save_draft','h3_restore_draft'].includes(data.action))throw new Error('Unknown folder action');
             const body={clip:data.clip,client:data.client};
             if(['approve','civitai_approve','civitai_reject','save_version','restore_version','h3_save_draft','h3_restore_draft'].includes(data.action)){
                 const current=node.properties.s3f_folder_entry;
                 if(current?.id!==data.clip)throw new Error('Open and review this video in Motion Studio first.');
                 const editor=workspaceEditor(node,current.editor_session);
                 if(!editor?.s3fEditorRevision)throw new Error('Wait for Motion Studio to load.');
-                body.revision=editor.s3fEditorRevision();body.replace=data.replace===true;body.expected=current.script_versions;
+                body.revision=editor.s3fEditorRevision();body.replace=data.replace===true;body.expected=data.expected??current.script_versions;
             }
-            for(const key of ['ignored','quality','note','tags','audio_sync','intensity','intensity_mode','version','name','subfolder','settings','category','compact','page','panel','excluded','confidence'])if(data[key]!==undefined)body[key]=data[key];
+            for(const key of ['id','ignored','quality','note','tags','audio_sync','intensity','intensity_mode','version','name','subfolder','settings','category','compact','page','panel','excluded','confidence'])if(data[key]!==undefined)body[key]=data[key];
             if(data.action==='review_audio_sync')body.clip_ids=data.clip_ids;
             if(data.action==='preflight'){body.settings=Object.fromEntries(node.widgets.map(w=>[w.name,w.value]));body.clip_ids=data.clip_ids;}
             const result=await post(data.action,body);
             if(data.action==='open'){
                 updateFolderNode(node,data.folder,result);node.s3fTimelineStatus.textContent=`Folder video · ${result.name}`;await refreshWorkspaces({signal:deadline});
             }
-            if(data.action==='approve'||data.action==='civitai_approve'){
+            if(data.action==='approve'||data.action==='civitai_approve'||data.action==='civitai_category'&&node.properties.s3f_folder_entry?.id===data.clip){
                 const entry=result.listing.entries.find(e=>e.id===data.clip);
-                updateFolderNode(node,data.folder,{...entry,script_versions:result.script_versions});await refreshWorkspaces({signal:deadline});
+                updateFolderNode(node,data.folder,{...entry,script_versions:result.script_versions||node.properties.s3f_folder_entry?.script_versions});await refreshWorkspaces({signal:deadline});
                 if(result.relocated){await workspaceEditor(node,entry.editor_session)?.s3fUpdate?.();for(const frame of win.s3fFolderFrames?.()||[])if(frame.key===`timeline:${entry.timeline}`)await frame.window.s3fTimelineLoad?.();}
             }
             if(data.action==='civitai_reject'&&result.deleted){updateFolderNode(node,data.folder,null);await refreshWorkspaces({signal:deadline});}

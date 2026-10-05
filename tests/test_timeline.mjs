@@ -75,6 +75,16 @@ function fixture(){
         config:{target_anchor:"mouth",target_person:0,axis_settings:{L0:{range:.2,center:50,invert:false,component:0}}},
         scripts:{L0:{version:"1.0",inverted:false,range:100,actions:structuredClone(main)}}};
 }
+test("Processing coverage bounds old full-duration sources and their regenerated context",()=>{
+    const project=fixture();project.metadata.processing_coverage=[[0,1000]];
+    project.metadata.processing_region={start_ms:0,end_ms:1000};
+    initializeTimeline(project);const track=project.timeline.tracks[0],saved=JSON.stringify(project.timeline.sources);
+    assert.deepEqual(trackCoverage(project,track),[0,1000]);
+    assert.deepEqual(boundedSelection(project,0,2000,track.id),[0,1000]);
+    assert.equal(trackProject(project,track).metadata.duration_ms,1000);
+    assert.equal(project.metadata.duration_ms,2000,'Main keeps the complete video clock');
+    assert.equal(JSON.stringify(project.timeline.sources),saved,'Reading bounds leaves saved snapshots unchanged');
+});
 test("Time selection keeps its source while inspecting main and copies all matching axes",()=>{
     const project=fixture();
     for(const axis of ['L1','L2','R0','R1','R2']){

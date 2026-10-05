@@ -22,6 +22,9 @@ from .sam3d_funscript.video_audio import extract_video_audio
 
 
 def register_routes():
+    from .sam3d_funscript.folder_recovery import configure_recovery
+    configure_recovery(Path(folder_paths.get_output_directory()) / 'sam3d_funscript',
+                       Path(folder_paths.get_user_directory()) / 'sam3d_funscript_recovery')
     routes = PromptServer.instance.routes
     assets = Path(__file__).parent / "assets"
     thumbnail_slots = asyncio.Semaphore(2)
@@ -38,7 +41,25 @@ def register_routes():
         from .sam3d_funscript.folder_store import FolderStore
         return FolderStore(Path(folder_paths.get_output_directory()) / "sam3d_funscript")
 
+    from .sam3d_funscript.foley_routes import register as register_foley
+    register_foley(PromptServer.instance, folder_store)
+    from .sam3d_funscript.variant_routes import register as register_variants
+    register_variants(PromptServer.instance, folder_store)
+
     civitai_download_slots = asyncio.Semaphore(2)
+
+    @routes.get('/sam3d_funscript/civitai-companion.user.js')
+    async def civitai_userscript(request):
+        return web.FileResponse(Path(__file__).parent/'tampermonkey'/'civitai-companion.user.js',
+                                headers={'Content-Type':'application/javascript; charset=utf-8','Cache-Control':'no-cache'})
+
+    @routes.get('/sam3d_funscript/civitai')
+    async def civitai_libraries(request):
+        from .sam3d_funscript.civitai_library import CivitaiLibrary
+        try:
+            result=await asyncio.to_thread(CivitaiLibrary(folder_store().root).libraries)
+            return web.json_response(result,headers={'Cache-Control':'no-store'})
+        except (ValueError,OSError) as error:raise web.HTTPBadRequest(text=str(error))
 
     @routes.get('/sam3d_funscript/civitai/{folder}/thumbnail/{clip}')
     async def civitai_local_thumbnail(request):
@@ -75,6 +96,8 @@ def register_routes():
             library.folders.read(folder)
             if action=='browse':result=await asyncio.to_thread(library.browse,folder,body)
             elif action=='gallery':result=await asyncio.to_thread(library.gallery,folder,body)
+            elif action=='tags':result=await asyncio.to_thread(library.tags,folder,body)
+            elif action=='tag_search':result=await asyncio.to_thread(library.search_tags,folder,body)
             elif action=='metadata_start':
                 catalogue=await asyncio.to_thread(library.catalogue,folder)
                 result=await asyncio.to_thread(library.metadata.start,folder,list(catalogue['items']),body.get('site','civitai.red'),library.token(),body.get('force',False))
@@ -181,12 +204,14 @@ def register_routes():
                 queue=FolderQueue(store.root)
                 if action=='queue_start':result=await asyncio.to_thread(queue.start,folder)
                 else:result=await asyncio.to_thread(queue.failed_start,folder,body['ticket'],str(body.get('error','Queue submission failed.')))
-            elif action in ('civitai_approve','civitai_reject'):
+            elif action in ('civitai_approve','civitai_reject','civitai_category'):
                 from .sam3d_funscript.civitai_library import CivitaiLibrary
                 from .sam3d_funscript.civitai_review import CivitaiReview
                 review=CivitaiReview(CivitaiLibrary(store.root))
                 if action=='civitai_approve':
                     result=await asyncio.to_thread(review.approve,folder,body['clip'],body.get('category',''),body['revision'],body.get('replace',False),body.get('expected'))
+                elif action=='civitai_category':
+                    result=await asyncio.to_thread(review.categorize,folder,body['id'],body.get('clip'),body.get('category',''),body.get('client'))
                 else:result=await asyncio.to_thread(review.reject,folder,body['clip'])
             elif action == 'ignore':
                 result = await asyncio.to_thread(store.ignore, folder, body['clip'], body.get('ignored', True), body.get('note', ''), compact=body.get('compact') is True)
@@ -210,9 +235,20 @@ def register_routes():
                 if action == 'dataset_status':
                     result = await asyncio.to_thread(uploader.read, folder)
                 else:
-                    result = await asyncio.to_thread(uploader.start, folder, body.get('repo'))
+                    options = {key: body[key] for key in ('encrypted', 'category', 'encryption_key', 'simulate', 'videos', 'include_videos') if key in body}
+                    result = await asyncio.to_thread(uploader.start, folder, body.get('repo'), **options)
             elif action == 'intensity':
                 result = await asyncio.to_thread(store.intensity_estimate, folder, body['clip'])
+            elif action == 'auto_quality':
+                # Older workspaces performed a read-only rating pass and cannot
+                # refresh Main after a change. Only the updated client opts in.
+                result = await asyncio.to_thread(store.assess_saved_draft, folder, body['clip'], select_sources=body.get('select_sources') is True)
+                if result['auto_quality'].get('scenes') and not store.read(folder).get('kind')=='h3':
+                    from .sam3d_funscript.tag_jobs import TagJobs
+                    await asyncio.to_thread(TagJobs(store.root).enqueue,folder,body['clip'])
+                result['entry'] = (await asyncio.to_thread(store.entry, folder, body['clip']))[0]
+            elif action == 'manual_review':
+                result = await asyncio.to_thread(store.defer_candidate, folder, body['clip'], body.get('signature'))
             elif action == 'lease':
                 result = await asyncio.to_thread(store.hold_review, folder, body.get('clip'), body['client'])
             elif action == 'preset':
@@ -243,9 +279,9 @@ def register_routes():
         except (ValueError, TypeError, KeyError, OSError) as error:
             raise web.HTTPBadRequest(text=str(error))
 
-    def processing_state(request):
+    async def processing_state(request):
         try:
-            state = processing_store().read(request.match_info["session"])
+            state = await asyncio.to_thread(processing_store().read, request.match_info["session"])
         except ValueError as error:
             raise web.HTTPBadRequest(text=str(error))
         if state is None:
@@ -254,7 +290,15 @@ def register_routes():
 
     @routes.get("/sam3d_funscript/timelines/{session}")
     async def processing_get(request):
-        return web.json_response(processing_state(request), headers={"Cache-Control": "no-store"})
+        try:
+            path = processing_store().directory(request.match_info['session']) / 'timeline.json'
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error))
+        if not await asyncio.to_thread(path.is_file):
+            raise web.HTTPNotFound(text="Queue the timeline node once to load its video.")
+        # Stores replace their files atomically. Serve the saved snapshot directly:
+        # FileResponse supplies an ETag and handles conditional reads off the loop.
+        return web.FileResponse(path, headers={'Cache-Control': 'private, no-cache'})
 
     @routes.post("/sam3d_funscript/timelines/{session}")
     async def processing_save(request):
@@ -274,7 +318,7 @@ def register_routes():
 
     @routes.get("/sam3d_funscript/timelines/{session}/video")
     async def processing_video(request):
-        path = Path(processing_state(request)["info"]["source"]["path"])
+        path = Path((await processing_state(request))["info"]["source"]["path"])
         if not path.is_file():
             raise web.HTTPNotFound(text="Source video moved; choose its new location in the workflow.")
         return web.FileResponse(path)
@@ -289,7 +333,7 @@ def register_routes():
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError('Cut edit must be a JSON object.')
-            state = processing_state(request)
+            state = await processing_state(request)
             if body['source_id'] != state['info']['source_id']:
                 raise PlanConflict('The source video changed. Reload the timeline before editing cuts.')
             expected = digest(body['expected_cuts'])
@@ -324,7 +368,7 @@ def register_routes():
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError('EDL import must be a JSON object.')
-            state = processing_state(request)
+            state = await processing_state(request)
             if body['source_id'] != state['info']['source_id']:
                 raise PlanConflict('The source video changed. Reload the timeline before importing cuts.')
             preview = body.get('preview', True)
@@ -336,7 +380,7 @@ def register_routes():
                 index = await asyncio.to_thread(frame_index, state['info'], processing_store().root / 'frame-index')
             result = await asyncio.to_thread(import_edl, body['text'], state['info'], index,
                 fps=body['fps'], start_timecode=body.get('start_timecode', ''), filename=body.get('filename', ''))
-            if processing_state(request)['info']['source_id'] != result['source_id']:
+            if (await processing_state(request))['info']['source_id'] != result['source_id']:
                 raise PlanConflict('The source video changed while reading the EDL. Reload the timeline.')
             if preview:
                 return web.json_response({'cuts': result, 'expected_cuts': digest(state.get('scene_cuts'))})
@@ -352,7 +396,7 @@ def register_routes():
 
     @routes.get("/sam3d_funscript/timelines/{session}/thumbnail")
     async def processing_thumbnail(request):
-        state = processing_state(request)
+        state = await processing_state(request)
         try:
             at = float(request.query.get("at_ms", "0"))
             if not math.isfinite(at):
@@ -394,13 +438,13 @@ def register_routes():
     @routes.get("/sam3d_funscript/timelines/{session}/frames")
     async def processing_frames(request):
         from .sam3d_funscript.frame_index import frame_index
-        state = processing_state(request)
+        state = await processing_state(request)
         if request.query.get("source_id") != state["info"]["source_id"]:
             raise web.HTTPConflict(text="The source changed. Reload the timeline.")
         try:
             async with frame_index_slots:
                 result = await asyncio.to_thread(frame_index, state["info"], processing_store().root / "frame-index")
-            if processing_state(request)["info"]["source_id"] != result["source_id"]:
+            if (await processing_state(request))["info"]["source_id"] != result["source_id"]:
                 raise web.HTTPConflict(text="The source changed while indexing frames. Reload the timeline.")
             return web.json_response(result)
         except (ValueError, OSError) as error:
@@ -410,7 +454,7 @@ def register_routes():
     async def processing_mask_frame(request):
         from contextlib import closing
         from .sam3d_funscript.reference_mask import MaskReader
-        state = processing_state(request)
+        state = await processing_state(request)
         identifier = request.match_info["mask"]
         if not re.fullmatch(r"[a-f0-9]{24}", identifier): raise web.HTTPNotFound()
         root = processing_store().directory(state["session"]).resolve()
@@ -429,21 +473,27 @@ def register_routes():
     @routes.get("/sam3d_funscript/editors/{session}")
     async def editor_get(request):
         try:
-            state = editor_store().read(request.match_info["session"])
+            path = editor_store().path(request.match_info["session"])
         except ValueError as error:
             raise web.HTTPBadRequest(text=str(error))
-        return web.json_response(state, headers={"Cache-Control": "no-store"})
+        if not await asyncio.to_thread(path.is_file):
+            return web.json_response(None, headers={'Cache-Control': 'no-store'})
+        return web.FileResponse(path, headers={'Cache-Control': 'private, no-cache'})
 
     @routes.post("/sam3d_funscript/editors/{session}")
     async def editor_save(request):
         # Pose projects can exceed aiohttp's default 1 MB request limit.
         request = request.clone(client_max_size=512 * 1024 * 1024)
         try:
-            body = await request.json()
+            text = await request.text()
             from .sam3d_funscript.folder_store import editing_session
-            with editing_session(request.match_info['session']):
-                state = editor_store().save(request.match_info["session"], body["project"], body["revision"])
-            return web.json_response({"revision": state["revision"]})
+            def persist():
+                body = json.loads(text)
+                with editing_session(request.match_info['session']):
+                    state = editor_store().save(request.match_info["session"], body["project"], body["revision"])
+                    return state['revision']
+            revision = await asyncio.to_thread(persist)
+            return web.json_response({"revision": revision})
         except (Conflict, PlanConflict) as error:
             raise web.HTTPConflict(text=str(error))
         except (ValueError, KeyError, TypeError) as error:
@@ -464,7 +514,7 @@ def register_routes():
         name = request.match_info["name"]
         if name == "viewer-standalone.html":
             return web.Response(text=standalone_html(), content_type="text/html", headers={"Cache-Control": "no-cache"})
-        if name not in ("folder-upload.mjs", "folder-tags.mjs", "h3-project.mjs", "h3-project.css", "civitai-browser.mjs", "civitai-queue.mjs", "civitai-browser.css", "folder.html", "folder.js", "folder.css", "viewer.html", "viewer.js", "viewer.css", "curve.mjs", "curve-edit.mjs", "patterns.mjs", "audio-analysis.mjs", "audio-patterns.mjs", "audio-lane.mjs", "timeline.mjs", "editor-session.mjs", "viewport.mjs", "device-output.mjs", "reference.html", "reference.js", "reference.css", "reference-edit.mjs", "reference-mask.mjs", "stabilization-steps.mjs", "mesh-anchor.mjs", "video-preview.mjs", "processing-timeline.html", "processing-timeline.css", "processing-timeline.js", "processing-timeline-edit.mjs", "workspace.html", "workspace.css", "workspace.js", "workflow-host.mjs", "cut-markers.mjs", "cut-import.mjs", "timeline-layout.mjs", "frame-clock.mjs", "processing-state.mjs", "timeline-restore.mjs", "timeline-subject.mjs"):
+        if name not in ("folder-categories.mjs", "variant-mask.mjs", "folder-variants.mjs", "folder-variants.css", "folder-foley.mjs", "folder-upload.mjs", "folder-tags.mjs", "h3-project.mjs", "h3-project.css", "civitai-browser.mjs", "civitai-queue.mjs", "civitai-browser.css", "folder.html", "folder.js", "folder.css", "viewer.html", "viewer.js", "viewer.css", "curve.mjs", "curve-edit.mjs", "patterns.mjs", "audio-analysis.mjs", "audio-patterns.mjs", "audio-lane.mjs", "timeline.mjs", "editor-session.mjs", "viewport.mjs", "device-output.mjs", "reference.html", "reference.js", "reference.css", "reference-edit.mjs", "reference-mask.mjs", "stabilization-steps.mjs", "mesh-anchor.mjs", "video-preview.mjs", "processing-timeline.html", "processing-timeline.css", "processing-timeline.js", "processing-timeline-edit.mjs", "workspace.html", "workspace.css", "workspace.js", "workflow-host.mjs", "cut-markers.mjs", "cut-import.mjs", "timeline-layout.mjs", "frame-clock.mjs", "processing-state.mjs", "timeline-restore.mjs", "timeline-subject.mjs"):
             raise web.HTTPNotFound()
         # Module entry points and imported helpers must revalidate together after
         # an update. Heuristic caching can otherwise mix incompatible exports.
@@ -472,7 +522,7 @@ def register_routes():
 
     @routes.get("/sam3d_funscript/reference-capabilities")
     async def reference_capabilities(request):
-        return web.json_response({"keyframes": 1, "tracking_modes": ["online", "offline"], "timeline_stabilize": 1, "reference_masks": 1, "mask_anchors": 1, "anchor_preview": 1, "timeline_scope": 1, "tracking_splits": 1, "subject_crop": 1, "automatic_scenes": 1, "automatic_stabilization": 1, "similarity_stabilization": 1, "orientation_stabilization": 1, "sam3_mask_seed": 1}, headers={"Cache-Control": "no-store"})
+        return web.json_response({"keyframes": 1, "tracking_modes": ["online", "offline"], "timeline_stabilize": 1, "reference_masks": 1, "mask_anchors": 1, "image_motion": 1, "anchor_preview": 1, "timeline_scope": 1, "tracking_splits": 1, "subject_crop": 1, "automatic_scenes": 1, "automatic_stabilization": 1, "similarity_stabilization": 1, "orientation_stabilization": 1, "sam3_mask_seed": 1}, headers={"Cache-Control": "no-store"})
 
     @routes.get('/sam3d_funscript/mask-seed-models')
     async def mask_seed_models(request):

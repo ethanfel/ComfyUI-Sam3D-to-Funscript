@@ -2,7 +2,9 @@
 
 Add **Folder Processing Timeline** (`S3F_FolderTimeline`) or load [the example workflow](../workflows/02_folder_library.json). Enter a folder path, leave **operation** on **prepare**, and queue once. **Open folder workspace** opens one clip at a time, with **Timeline** and **Motion Studio** tabs. Only the active editor and its video preview are visible; switching tabs pauses playback and keeps your edits, selection and scroll position. Opening a clip never starts playback. No output connections are needed.
 
-**Folder tools** groups **Audio sync**, **Tags**, **Processing**, and **Presets** in one compact bar. Open one tool at a time; click it again to collapse it. Wide windows show controls and help side by side, and smaller windows stack them. Filters, review order, preload status and clip navigation stay together above the current clip.
+The library tabs, review pools, folder picker and search share compact browsing rows. **Library info** shows the folder path and totals. **Filters & draft check** contains script-status and star filters, saved-draft analysis and nearby-clip preloading; its label counts active filters. **Folder tools** expands **Audio sync**, **Tags**, **Processing**, **Presets**, and **Hugging Face**. Open one tool at a time; click it again to collapse its panel.
+
+Category, ratings and approval stay visible on the current clip. Expand **Tags & draft checks** for tags, automatic curve selection, inspection flags and script versions. Its summary shows tag and flag counts and the suggested rating. Approval help and keyboard shortcuts are inside that section. These disclosures keep their state while moving between clips.
 
 When switching clips, the editor area keeps its height and shows a loading indicator over the paused previous view. The incoming editor replaces it after its project and first video frame are ready. Your selected editor tab and scroll position are retained. The previous view is read-only during this transition; it cannot receive edits or approvals intended for the next clip. If loading stalls, **Reload editor** retries just that panel.
 
@@ -20,7 +22,7 @@ Replacing an approved export also removes axes you disabled in Main. All replace
 
 ## Bulk processing
 
-Open **Subfolders** and tick one or more folders, then expand **Bulk automatic processing** and click **Process selected folders**. **Whole folder** includes everything; **Clear** removes the selection. Selected folders include their nested folders, and overlapping selections process each clip only once. Show, Quality and Find filter the review list, not the batch. Processing keeps each clip’s own folder preset and uses the node's model, sampling, batch size and cut sensitivity. Automatic mode finds scenes, prepares all detected people and four anchors, and uses any stabilization masks already prepared separately for each video. A single shared mask input must be disconnected for bulk processing.
+Open **Subfolders** and tick one or more folders, then expand **Bulk automatic processing** and click **Process selected folders**. **Whole folder** includes everything; **Clear** removes the selection. Selected folders include their nested folders, and overlapping selections process each clip only once. Show, Quality and Find filter the review list, not the batch. Processing keeps each clip’s own folder preset and uses the node's model, sampling, batch size and cut sensitivity. Automatic mode finds scenes, prepares all detected people and five anchors, and uses any stabilization masks already prepared separately for each video. A single shared mask input must be disconnected for bulk processing.
 
 The batch runs sequentially through ComfyUI's queue. It skips matching base or multi-axis funscripts, skipped videos, and drafts already completed by a previous bulk pass. Eligibility is checked again before each clip, including scripts that appear while a batch is running. Failed clips are listed and do not stop later clips. **Check models** verifies the selected SAM3D model, person detector and any required stabilization tracker before inference; starting bulk performs this check too. The remaining-time estimate starts after the first clip and uses observed processing times, so clips of different lengths can change it considerably.
 
@@ -38,9 +40,13 @@ Existing funscripts are display filters, not permanent exclusions from editing. 
 
 **Approve & save next to video** saves the current Main scripts as `video.funscript`, `video.surge.funscript`, `video.sway.funscript`, `video.twist.funscript`, `video.roll.funscript` and `video.pitch.funscript`, for the axes present in the project. These are ordinary Main scripts, as in the project ZIP; a separate device-output profile is not substituted.
 
-Temporary Civitai downloads can also be approved from **Local clips**. Choose or type a folder in **Save into category**; a new category is created when you approve. **Approve & save in category** moves the video and approved Main scripts there. **Approve & next** does the same and opens the next clip in the current review order. The category starts with that clip's download destination, when provided. Until approval, its script stays a draft.
+Temporary Civitai downloads can also be approved from **Local clips**. **Save into category** opens a searchable picker attached to the field. Search words can match anywhere in a folder path; results show the category name and its parent. Use the arrow keys and Enter or click a result. You can also type a new path; a new category is created when you approve. **Approve & save in category** moves the video and approved Main scripts there. **Approve & next** does the same and opens the next clip in the current review order. The category starts with that clip's download destination, when provided. Until approval, its script stays a draft.
+
+For a Civitai clip already saved locally, **Category / folder → Move to category** moves that copy and its saved scripts to an existing or newly typed subfolder. It preserves its draft, review, approval status and open editors. The current clip stays open if the destination is outside the selected folders. **Subfolders** filters the review list and **Review order** changes browsing order; the video selector itself does not change a clip's folder.
 
 When scripts already exist, the button reads **Approve & replace scripts**. It checks that those files still match the versions seen when the clip was opened and stores originals in `.s3f-backups/<timestamp-id>/` beside the video before replacing them. A handled write failure restores the originals and removes only new files created by that attempt. Reopen the clip if outside changes prevent approval.
+
+Reprocessing and status refreshes preserve that reviewed file snapshot, so you can replace scripts after refining Main. Reopening after an outside change keeps your edited Main; it refreshes the file snapshot used for approval.
 
 Approval and switching first save the open editors. Approval checks the Motion Studio revision and video identity. During bulk processing, only the clip being processed is read-only: other completed clips can be edited and approved. Opening a waiting clip for review defers it from this pass, avoiding a collision with your edits. Completed results appear in the open viewer as each clip finishes. An ordinary queued single-clip job still blocks switching until it finishes.
 
@@ -58,13 +64,81 @@ Review checks identify missing tracking samples, uncertain person detections, cl
 
 Select exactly one subfolder, open **Folder tools → Presets**, adjust its preferred anchor, smoothing, adaptive/fixed movement range, sample FPS, batch size and cut sensitivity, then save. Nested folders inherit the nearest saved parent preset. Without a saved preset, the node settings are used. Models always come from the node.
 
-Presets apply to automatic processing, including a manual rerun of Automatic. All detected people and all four anchors remain available; the preferred anchor changes which candidate is suggested first. Manual and locked regions are retained. Presets cannot be changed during a batch, keeping its settings consistent.
+Presets apply to automatic processing, including a manual rerun of Automatic. All detected people and all five anchors remain available; the preferred anchor changes which candidate is suggested first. Manual and locked regions are retained. Presets cannot be changed during a batch, keeping its settings consistent.
 
 ## Ratings and skipped videos
 
 To label a category at once, choose one or more **Subfolders**, open **Folder tools → Audio sync**, and click **Mark all as Audio sync**. The panel shows the number of clips and existing Audio sync labels before you apply it. It includes nested folders and all drafts, approved scripts and skipped clips within that scope; Show, Quality and Find only filter the review list. Overlapping folder choices update each clip once. **Clear Audio sync** removes the label from that same scope. Ratings, notes, intensity, approval status and curves are preserved. This updates the clips currently listed; it is not a preset for future downloads. Labels are included on the next dataset export. Bulk labels save directly through the Folder API, so an older main-tab handler cannot reject the action; a ComfyUI main-tab reload is not required for this update.
 
 Set **Quality** from 1–5 stars, optionally add a **Note**, and click **Save review**. Check **Audio sync** to label a script synchronized to audio. This label is separate from stars and approval, survives reopening and reprocessing, and is included as `audio_sync` in public dataset variants and catalog rows. Set **Intensity** beside Note from **1 · Very gentle** to **5 · Very strong**, or leave it **Unrated**. The small meter displays your rating. It describes how intense the motion feels, separately from quality and Audio sync, and is included as `intensity` in dataset exports (0 means unrated). It stays attached when skipping, restoring, approving or reopening a clip. Pending review changes are also saved before switching clips or approving. Filters offer unrated, 1–2 stars, and individual higher ratings. Ratings are attached to the clip's script/draft and retained on approval or reprocessing; revise them after improving a result.
+
+**Ready to review** is a curated shortlist for a quick approval pass. It includes
+unapproved 4–5 star automatic drafts with a clear source choice whose sections already fill
+Main, with content tagging finished. Approved, skipped, set-aside, processing,
+audio-sync and explicitly returned drafts are excluded. Use the Suggested stars
+filter to narrow the list to five stars. Preview each clip, then **Approve & next**
+to export it or **Needs work & next** to move it to **Manual drafts**. Manual drafts
+also includes weaker results and preserved Main curves that still need review.
+
+Approval accepts the suggested stars for an unrated candidate, while retaining a
+rating you already chose. Returning a candidate keeps all curves, files, tags and
+notes; it does not skip, delete or reprocess the clip. The same draft stays in
+Manual drafts after reanalysis and reopening the workspace. A new automatic
+result with new source curves may qualify again. The normal review carousel
+and nearby-clip preloading use whichever list you choose.
+
+Completed folder/Civitai processing also queues missing content tags using the
+existing tagger settings (default: Civitai plus the local first-frame image tagger).
+This runs in the background and reuses completed tag results. New clips join a
+running tagging pass through a saved pending list. Interrupted automatic work
+resumes when the workspace polls tagging status; an explicit stop is respected.
+Tagging failures remain visible on the clip and can be retried through Tags.
+H3 projects keep their own review workflow.
+
+**Suggested stars** are a separate, automatic assessment of the latest generated
+curves. The second rating filter can isolate five-star clean drafts, lower
+suggestions, or clips with no suggestion yet. Notes and approval never change automatically. Quality stays separate until
+you explicitly accept it or approve an unrated shortlisted candidate. **Use suggested stars** copies the suggestion into Quality;
+save or approve normally to accept it.
+
+Enable **Apply automatically** beside that button to keep Quality matched to the
+current suggestion for each clip you review, including clips with an existing
+rating. The option starts off and is remembered for this folder in this browser.
+Updated suggestions apply as they arrive; clips without a current suggestion and
+Audio-sync clips keep their rating. Save review, navigation and approval persist
+the value as usual. Choosing Quality manually (including a keyboard shortcut)
+turns automatic application off. This does not approve clips or bulk-rate the library.
+
+Each completed processing run records its suggestion and adds the **clean auto
+draft** tag immediately when every automatic scene meets the five-star checks.
+The tag describes the assessed automatic selection, not later manual edits to Main.
+Timing still needs a visual review. Audio-sync clips receive no visual suggestion.
+The automatic tag is stored under the `curve` tag source and follows the existing
+HF tag export path; it does not approve or publish a script.
+
+**Select best curves** compares saved automatic sources and selects the best curve
+for each scene. For unapproved, untouched automatic drafts it rebuilds Main
+using the existing joins, saves a recovery version, and refreshes Motion Studio.
+Manual Main edits, locked curves, approved scripts and explicitly declined
+candidates are preserved. It uses saved curves and poses without loading video
+or running detection. Overlap warnings remain visible during the final preview;
+they do not alone exclude an otherwise strong four-star curve.
+Missing content tags are queued separately in the background. **Check existing drafts (N)** counts and assesses only unassessed, unapproved
+generated drafts in Ready to review or Manual drafts, within the selected folders
+(including nested folders). Approved/existing scripts, empty editor sessions,
+skipped, set-aside, audio-sync and actively processing clips are excluded. Show, Quality, Suggested stars and
+Find do not narrow that action. Navigation remains usable and **Stop after clip**
+ends it after the current assessment. The active clip's editor is briefly read-only
+while its sources are compared; the result reports how many Main selections changed.
+Clips already checked with the current analysis version are skipped while
+unchecked drafts remain. Once they are all checked, the button becomes
+**Recheck existing drafts (N)** so you can explicitly compare the eligible
+drafts again. Use **Select best curves** to check one clip again.
+If analysis changes the open clip's review group, it stays open with a notice
+until you navigate or change filters. Refreshing Main keeps the current Motion
+Studio range and does not reload the processing timeline.
+A changed draft or an analysis error
+is reported instead of saving a stale suggestion.
 
 **Auto intensity** presets Intensity from Main’s L0 stroke curve and refreshes within about a second after curve edits finish saving. New unrated clips start in Auto; existing nonzero ratings stay Manual. Choose a value (including Unrated) to switch to Manual, or tick Auto again to resume estimation. Review saves, navigation and approval persist the setting.
 

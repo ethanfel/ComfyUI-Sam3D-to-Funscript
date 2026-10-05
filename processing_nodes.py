@@ -458,6 +458,15 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
                 kwargs['plan_json']=json.dumps(submitted)
         result = super().run(VideoFromFile(str(Path(listing['root']) / entry['name'])), model_file,
             operation=operation, extra_pnginfo=extra, **kwargs)
+        if operation in ('automatic','all','selected','unfinished','extract_anchors') and isinstance(result['result'][0],dict):
+            suggestion=folders.record_auto_quality(listing['folder'],entry['id'],result['result'][0])
+            entry={**entry,**{k:v for k,v in suggestion.items() if k!='clip'}}
+            if self.LIBRARY_KIND!='h3':
+                from .sam3d_funscript.tag_jobs import TagJobs
+                TagJobs(folders.root).enqueue(listing['folder'],entry['id'])
+            # Refresh status without losing the reviewed sidecar hashes from open.
+            # Rehashing here would silently accept outside edits made during inference.
+            entry={**entry,**folders.entry(listing['folder'],entry['id'])[0]}
         # Editor saves can be newer than the last published project file.
         if operation == 'prepare':
             editor = folders.editors.read(entry['editor_session'])

@@ -1,6 +1,6 @@
 // Page/panel navigation shares the ordinary Timeline and Motion Studio editors.
 export function h3Project({folder, change, run, open, host}){
-    const style=document.createElement('link');style.rel='stylesheet';style.href=new URL('./h3-project.css?v=2',import.meta.url);document.head.append(style);
+    const style=document.createElement('link');style.rel='stylesheet';style.href=new URL('./h3-project.css?v=4',import.meta.url);document.head.append(style);
     const root=document.createElement('section');root.id='h3-project';root.hidden=true;
     document.querySelector('.filters').before(root);
     root.innerHTML=`<div class="controls"><label>Page <select id="h3-page"></select></label><button id="h3-exclude">Exclude page</button><label><input id="h3-older" type="checkbox"> All completed takes</label><span id="h3-summary" class="hint"></span></div>
@@ -75,7 +75,7 @@ export function h3Project({folder, change, run, open, host}){
       <p class="hint">Select panels without loading their videos. Start uses these exact takes. Existing scripts stay untouched until approval. You can remove waiting clips while another clip processes.</p>
       <div class="controls"><button id="h3-start-queue" class="primary">Start selected</button><button id="h3-pause-queue">Pause after clip</button><button id="h3-stop-queue">Stop now</button><span id="h3-queue-status" role="status"></span></div><div id="h3-queue-items"></div>`;
     main.insertBefore(queue,local);
-    const trial=document.createElement('section');trial.innerHTML=`<div class="controls"><button id="h3-cancel-probe">Cancel detector check</button><label>Anchor <select id="h3-trial-anchor"><option value="pelvis">Pelvis</option><option value="mouth">Mouth</option><option value="left_hand">Left hand</option><option value="right_hand">Right hand</option></select></label><button id="h3-trial">Test 2 seconds</button></div><p id="h3-trial-status" class="hint">Check the current video, select a detected person, then test its pose and curve before processing the whole take.</p><canvas id="h3-trial-curve" width="650" height="150" hidden aria-label="Trial stroke curve"></canvas>`;
+    const trial=document.createElement('section');trial.innerHTML=`<div class="controls"><button id="h3-cancel-probe">Cancel detector check</button><label>Anchor <select id="h3-trial-anchor"><option value="pelvis">Pelvis</option><option value="chest">Chest</option><option value="mouth">Mouth</option><option value="left_hand">Left hand</option><option value="right_hand">Right hand</option></select></label><button id="h3-trial">Test 2 seconds</button></div><p id="h3-trial-status" class="hint">Check the current video, select a detected person, then test its pose and curve before processing the whole take.</p><canvas id="h3-trial-curve" width="650" height="150" hidden aria-label="Trial stroke curve"></canvas>`;
     $('checks').append(trial);let chosenPerson=null,trialRunning=false;
     $('checks').querySelector('summary').textContent='Drawing preflight · boxes, pose and motion';
     function cancelProbe(){if(probeRequest){fetch(endpoint('cancel_probe'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:probeRequest})}).catch(()=>{});probeController?.abort();}}
@@ -95,16 +95,17 @@ export function h3Project({folder, change, run, open, host}){
     $('start-queue').onclick=async()=>{const ids=[...queued].filter(id=>eligible(listing.entries.find(e=>e.id===id)));if(!ids.length)return;const result=await run($('reprocess').checked?'reprocess':'bulk',{clip_ids:ids});if(result){ids.forEach(id=>queued.delete(id));rememberQueue();}};
     $('pause-queue').onclick=()=>run('pause',{});$('stop-queue').onclick=()=>run('cancel',{});
     $('exclude-panel').onclick=()=>run('h3_exclude_panel',{panel:selectedPanel,excluded:!(listing.h3.excluded_panels||[]).includes(selectedPanel)});
-    $('open-panel').onclick=async()=>{const e=mainFor(selectedPanel)||listing.entries.find(e=>e.h3?.panel_id===selectedPanel);if(e)await open(e.id);};
+    $('open-panel').onclick=async()=>{const e=mainFor(selectedPanel)||listing.entries.find(e=>e.h3?.panel_id===selectedPanel);if(e&&await open(e.id))showView('review');};
     function renderNavigator(){
         const pages=$('pages'),key=JSON.stringify([listing.h3.pages,listing.h3.panels,listing.entries.map(e=>[e.id,e.status,e.batch_result,e.processing,e.script_warning]),listing.h3.excluded_pages,$('page').value]);
-        if(pages.dataset.key!==key){pages.dataset.key=key;pages.replaceChildren(button('All pages',()=>browsePage('')));
+        if(pages.dataset.key!==key){const scroll=pages.scrollTop;pages.dataset.key=key;pages.replaceChildren(button('All pages',()=>browsePage('')));
             for(const p of listing.h3.pages){const entries=listing.entries.filter(e=>e.h3?.page_id===p.id&&e.h3.main),done=entries.filter(e=>['approved','existing'].includes(e.status)).length;
                 const b=button('',()=>browsePage(p.id));b.setAttribute('aria-current',String(p.id===$('page').value));b.title=p.name;
                 if(p.image)b.append(thumb('page',p.id,p.image_version));b.append(el('strong',`Page ${p.order+1}`),el('small',p.error?'Needs attention':listing.h3.excluded_pages.includes(p.id)?'Excluded':`${done}/${entries.length} saved · ${p.panels||0} panels`));pages.append(b);}
+            pages.scrollTop=scroll;
         }
         const panelRows=listing.h3.panels.filter(p=>!$('page').value||p.page_id===$('page').value),panelKey=JSON.stringify([key,selectedPanel,[...queued],$('reprocess').checked,listing.h3.excluded_panels,busy]);
-        if($('panels').dataset.key!==panelKey){$('panels').dataset.key=panelKey;$('panels').replaceChildren();
+        if($('panels').dataset.key!==panelKey){const scroll=$('panels').dataset.page===$('page').value?$('panels').scrollTop:0;$('panels').dataset.page=$('page').value;$('panels').dataset.key=panelKey;$('panels').replaceChildren();
             for(const p of panelRows){const e=mainFor(p.id),row=el('article',undefined,'h3-panel-card');row.dataset.panel=p.id;row.classList.toggle('selected',p.id===selectedPanel);
                 const check=el('input');check.type='checkbox';check.checked=!!e&&queued.has(e.id);check.disabled=!eligible(e);check.setAttribute('aria-label',`Queue page ${listing.h3.pages.find(page=>page.id===p.page_id)?.order+1}, panel ${p.order+1}`);check.onchange=()=>{if(check.checked)queued.add(e.id);else queued.delete(e.id);rememberQueue();};
                 const b=button('',()=>{selectedPanel=p.id;$('panel').value=p.id;invalidate();change();});if(p.image)b.append(thumb('panel',p.id,p.image_version));b.append(el('strong',`Panel ${p.order+1}`),el('small',!$('page').value?`${p.page_id} · ${reason(e)}`:reason(e)));
@@ -114,6 +115,7 @@ export function h3Project({folder, change, run, open, host}){
                 row.append(check,b);$('panels').append(row);
             }
             if(!panelRows.length)$('panels').append(el('p',listing.h3.pages.find(p=>p.id===$('page').value)?.error||'No panels on this page.','hint'));
+            $('panels').scrollTop=scroll;
         }
         for(const id of ['save-draft','restore-draft'])$(id).disabled=busy||!current||current.processing||!accepts(current)||!!selectedPanel&&current.h3?.panel_id!==selectedPanel;
         const supported=listing.h3.workspace_version>=2;
@@ -133,6 +135,7 @@ export function h3Project({folder, change, run, open, host}){
         const batch=listing.batch,active=batch?.stage==='running',rows=$('queue-items');rows.replaceChildren();
         const pending=[...queued].map(id=>listing.entries.find(e=>e.id===id)||{id,name:'Unavailable take'});
         const ready=pending.filter(eligible);$('queue-title').textContent=`Processing queue · ${ready.length} selected${active?' · running':''}`;
+        $('tab-processing').textContent=`Processing${active?' · running':ready.length?' · '+ready.length+' selected':''}`;
         $('start-queue').disabled=busy||active||!ready.length;$('pause-queue').disabled=$('stop-queue').disabled=!active;
         if(batch?.stage)$('queue-status').textContent=`${batch.stage} · ${batch.completed?.length||0}/${batch.total||0} ready · ${batch.failed?.length||0} failed`;
         function row(label,status,remove){const r=el('div',undefined,'h3-queue-row');r.append(el('span',label),el('small',status));if(remove)r.append(button('Remove',remove));rows.append(r);}
@@ -142,10 +145,39 @@ export function h3Project({folder, change, run, open, host}){
 
     const settings=document.createElement('details');settings.id='h3-settings';settings.innerHTML=`<summary>Processing presets &amp; portable drafts</summary>
     <div class="controls"><label>Save preset for <select id="h3-preset-scope"><option value="project">Project</option><option value="page">Selected page</option><option value="panel">Selected panel</option></select></label><button id="h3-load-preset">Load effective preset</button><button id="h3-save-preset">Save these settings</button></div>
-    <div class="controls"><label>Confidence <input id="h3-preset-confidence" type="number" min="0.05" max="1" step="0.05" value="0.15"></label><label>Anchor <select id="h3-preset-anchor"><option value="auto">Best candidate</option><option value="pelvis">Pelvis</option><option value="mouth">Mouth</option><option value="left_hand">Left hand</option><option value="right_hand">Right hand</option></select></label><label>Smoothing (ms) <input id="h3-preset-smoothing" type="number" min="0" max="2000" value="30"></label><label>Sample FPS <input id="h3-preset-fps" type="number" min="0" max="120" value="0"></label></div>
+    <div class="controls"><label>Confidence <input id="h3-preset-confidence" type="number" min="0.05" max="1" step="0.05" value="0.15"></label><label>Anchor <select id="h3-preset-anchor"><option value="auto">Best candidate</option><option value="pelvis">Pelvis</option><option value="chest">Chest</option><option value="mouth">Mouth</option><option value="left_hand">Left hand</option><option value="right_hand">Right hand</option></select></label><label>Smoothing (ms) <input id="h3-preset-smoothing" type="number" min="0" max="2000" value="30"></label><label>Sample FPS <input id="h3-preset-fps" type="number" min="0" max="120" value="0"></label></div>
     <p class="hint">Project → page → panel. Load a working setup, change the destination scope, then save to reuse it. Existing curves are kept. Zero FPS uses all video frames.</p><p id="h3-settings-status" class="hint" role="status"></p>
     <div class="controls"><button id="h3-save-draft">Save portable draft in project</button><button id="h3-restore-draft">Restore portable draft</button></div><p class="hint">Stores editable Main curves, axis settings and review notes beside this project. Restore checks the video content and keeps a recovery version. Detection caches stay in ComfyUI. Approved sidecars are written only by Approve.</p>`;
     main.insertBefore(settings,local);
+    const tabs=el('nav',undefined,'h3-view-tabs');tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','H3 workspace views');
+    const views=new Map();let activeView='review';
+    for(const [id,label]of [['review','Review & edit'],['drawing','Drawing check'],['processing','Processing']]){
+        const tab=button(label,()=>showView(id)),panel=el('section',undefined,'h3-view');tab.id='h3-tab-'+id;panel.id='h3-view-'+id;
+        tab.setAttribute('role','tab');tab.setAttribute('aria-controls',panel.id);tab.setAttribute('aria-selected',String(id===activeView));tab.tabIndex=id===activeView?0:-1;
+        panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby',tab.id);panel.hidden=id!==activeView;tabs.append(tab);main.append(panel);views.set(id,{tab,panel});
+        tab.onkeydown=event=>{const keys=['ArrowLeft','ArrowRight','Home','End'];if(!keys.includes(event.key))return;event.preventDefault();const ids=[...views.keys()],index=ids.indexOf(id),next=event.key==='Home'?0:event.key==='End'?ids.length-1:(index+(event.key==='ArrowRight'?1:-1)+ids.length)%ids.length;showView(ids[next]);views.get(ids[next]).tab.focus();};
+    }
+    controls.after(tabs,document.getElementById('status'));
+    views.get('review').panel.append(local,workbench);
+    views.get('drawing').panel.append($('checks'));$('checks').open=true;
+    views.get('processing').panel.append(queue,settings);queue.open=true;
+    const reviewOptions=el('details');reviewOptions.id='h3-review-options';reviewOptions.append(el('summary','Filter takes'),local.querySelector('.filters'));local.prepend(reviewOptions);
+    document.getElementById('review-options').open=true;
+    const currentCard=document.getElementById('current'),heading=el('div',undefined,'h3-take-heading'),extras=el('details'),extrasTitle=el('summary');
+    extras.id='h3-review-extras';extrasTitle.id='h3-review-extras-title';extras.append(extrasTitle);
+    const note=document.getElementById('note'),saveNote=document.getElementById('review'),noteRow=el('div',undefined,'controls');
+    document.getElementById('quality').closest('.controls').hidden=true;
+    note.placeholder='Tracking decisions or corrections for this take';saveNote.textContent='Save note';noteRow.append(note.closest('label'),saveNote);
+    extras.append(noteRow,document.getElementById('versions-panel'),document.getElementById('problems'),document.getElementById('approval-hint'));
+    heading.append(document.getElementById('selected'),document.getElementById('detail'));currentCard.prepend(heading);
+    currentCard.after(extras,document.getElementById('editors'));
+    document.getElementById('quality-filter').value='all';
+    for(const id of ['quality-filter','version-quality'])document.getElementById(id).closest('label').hidden=true;
+    document.getElementById('clip-tags').closest('.controls').hidden=true;
+    for(const id of ['clip-tags-origin','folder-tools'])document.getElementById(id).hidden=true;
+    function showView(id){
+        activeView=id;for(const [key,{tab,panel}]of views){const selected=key===id;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;panel.hidden=!selected;}change();
+    }
     let loadedPreset={preferred_anchor:'auto',smoothing_ms:30,range_mode:'adaptive',movement_range:.2,sample_fps:0,batch_size:8,cut_sensitivity:'normal',confidence:.15};
     async function presetRequest(save){
         const scope=$('preset-scope').value,body={};
@@ -213,12 +245,22 @@ export function h3Project({folder, change, run, open, host}){
         if(!confidenceDirty&&document.activeElement!==$('confidence'))$('confidence').value=value.h3.confidence??.15;
         const count=value.entries.filter(accepts).length;const mains=value.entries.filter(e=>e.h3?.main),saved=mains.filter(e=>['approved','existing'].includes(e.status)).length;
         $('summary').textContent=`${saved}/${mains.length} main scripts saved · ${mains.filter(e=>e.batch_result==='ready'&&e.status==='pending').length} drafts · ${count} takes in view`;
-        document.getElementById('ignore').textContent='Exclude video';document.getElementById('ignore-next').textContent='Exclude & next';
-        document.getElementById('restore').textContent='Restore video';
-        if(current?.h3?.page_excluded||current?.h3?.panel_excluded){document.getElementById('restore').disabled=true;document.getElementById('detail').textContent+=' · Restore its page to include this video';}
+        document.getElementById('approve').textContent=entry?.existing.length?'Approve & replace funscript':'Approve & save funscript';
+        document.getElementById('approve-next').textContent='Approve & next take';
+        document.getElementById('ignore').textContent='Exclude take';document.getElementById('ignore-next').textContent='Exclude & next';
+        document.getElementById('restore').textContent='Restore take';
+        document.getElementById('open').textContent='Open selected take';
+        document.getElementById('approval-hint').textContent=entry?`Saves Main beside ${entry.name.split('/').at(-1)} in this take’s project folder, ready for FunCiv. Existing scripts are backed up before replacement.`:'';
+        if(entry){
+            const state=entry.processing?'Generating draft · this take is read-only':entry.status==='ignored'?'Excluded from tracking':['approved','existing'].includes(entry.status)?'Funscript saved beside this take':entry.draft||entry.batch_result==='ready'?'Draft · not yet saved for FunCiv':'No funscript yet';
+            document.getElementById('detail').textContent=state+(entry.script_warning?' · '+entry.script_warning:'')+(entry.error?' · Last processing error: '+entry.error:'');
+        }
+        if(current?.h3?.page_excluded||current?.h3?.panel_excluded){document.getElementById('restore').disabled=true;document.getElementById('detail').textContent+=` · Restore its ${current.h3.page_excluded?'page':'panel'} to include this take`;}
+        const issueCount=document.getElementById('issues').children.length;
+        extrasTitle.textContent='Notes, saved versions & checks'+(issueCount?` · ${issueCount} range${issueCount===1?'':'s'} to inspect`:'');
         renderNavigator();renderQueue();
         document.getElementById('bulk').textContent=$('page').value?'Process eligible videos on this page':'Process eligible project videos';
-        document.querySelector('#bulk-panel p.hint').textContent='Creates drafts in reading order for the page and take scope above. Still / camera-motion takes, excluded pages/videos, existing scripts and completed automatic drafts are skipped. Show, Quality and Find only filter review. All people and four anchors are prepared; approve each result after review.';
+        document.querySelector('#bulk-panel p.hint').textContent='Creates drafts in reading order for the page and take scope above. Still / camera-motion takes, excluded pages/videos, existing scripts and completed automatic drafts are skipped. Show, Quality and Find only filter review. All people and five anchors are prepared; approve each result after review.';
     }
-    return {render,accepts,matchesPage:entry=>!!entry&&listing.entries.some(e=>e.id===entry.id)&&(!$('page').value||entry.h3?.page_id===$('page').value)&&(!selectedPanel||entry.h3?.panel_id===selectedPanel)};
+    return {render,accepts,reviewVisible:()=>activeView==='review',matchesPage:entry=>!!entry&&listing.entries.some(e=>e.id===entry.id)&&(!$('page').value||entry.h3?.page_id===$('page').value)&&(!selectedPanel||entry.h3?.panel_id===selectedPanel)};
 }

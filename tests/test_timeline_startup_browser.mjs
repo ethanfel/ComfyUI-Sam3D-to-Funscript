@@ -14,7 +14,7 @@ assert.equal(encoded.status,0,encoded.stderr.toString());
 const session='a'.repeat(32),draftKey=`s3f-processing-timeline:${session}`,api=`/sam3d_funscript/timelines/${session}`;
 const state={session,revision:1,info:{source_id:'neutral',source:'neutral.mp4',start:'0',duration:'2',source_origin:'0',rate:'2',width:160,height:120,end_ms:2000},plan:{version:1,source_id:'neutral',tracking:[],stabilization:[],selection:[0,0],selected_ids:[],join_ms:200,gap_policy:'hold',chunk_seconds:30},report:null,project:null};
 let warming=true,brokenModule=false,brokenEdl=true,brokenApi=false,stalledFrames=false,posts=0;
-const helpers={'cut-markers.mjs':'cutSideRange','processing-timeline-edit.mjs':'regionFromSelection'},requests=[];
+const helpers={'cut-markers.mjs':'cutSideRange','processing-timeline-edit.mjs':'regionFromSelection'},requests=[],stateReads=[];
 const server=http.createServer((req,res)=>{
  const url=new URL(req.url,'http://localhost'),name=path.basename(url.pathname);requests.push(req.url);
  url.pathname=url.pathname.replace(/^\/api\//,'/');
@@ -23,7 +23,11 @@ const server=http.createServer((req,res)=>{
   res.setHeader('Content-Type','text/html');
   res.end(`<script type="module">await import('/api/sam3d_funscript/assets/cut-markers.mjs');await import('/api/sam3d_funscript/assets/processing-timeline-edit.mjs');window.primed=true;</script>`);return;
  }
- if(url.pathname===api){res.setHeader('Content-Type','application/json');res.writeHead(brokenApi?503:200);res.end(JSON.stringify(brokenApi?{error:'Server temporarily unavailable'}:state));return;}
+ if(url.pathname===api){
+  const etag='"state-'+state.revision+'"',status=brokenApi?503:req.headers['if-none-match']===etag?304:200;
+  stateReads.push(status);res.setHeader('Content-Type','application/json');res.setHeader('ETag',etag);res.writeHead(status);
+  res.end(status===304?undefined:JSON.stringify(brokenApi?{error:'Server temporarily unavailable'}:state));return;
+ }
  if(url.pathname===api+'/frames'){if(stalledFrames)return;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({source_id:'neutral',first_frame:0,end_frame:4,times_ms:[0,500,1000,1500],end_ms:2000}));return;}
  const file=url.pathname===api+'/video'?clip:url.pathname.startsWith('/sam3d_funscript/assets/')?path.join(root,'assets',name):null;
  if(!file||!fs.existsSync(file)||brokenModule&&name==='processing-timeline.js'||brokenEdl&&name==='cut-import.mjs'){res.writeHead(404);res.end();return;}
@@ -53,6 +57,22 @@ try{
  assert.equal(errors.length,0);
  for(const name of Object.keys(helpers))assert.ok(requests.slice(afterWarm).some(p=>p.includes(name+'?')),name+' must bypass the old cached module');
  console.log('PASS: upgrade loads despite old cached helper exports');
+
+ // Hidden editor tabs must not poll, and promotion must join an existing read
+ // rather than announcing readiness while that request is still outstanding.
+ await evaluate('window.s3fFolderEditorVisible=()=>false');
+ const beforeConditional=stateReads.length;
+ assert.equal(await evaluate('(()=>{const first=window.s3fTimelineLoad(),second=window.s3fTimelineLoad();return first===second})()'),true);
+ await until(()=>stateReads.length>beforeConditional,'conditional timeline read');
+ await evaluate('window.s3fTimelineLoad()');
+ assert.equal(stateReads.at(-1),304);
+ const beforeHidden=stateReads.length;await pause(4300);
+ assert.equal(stateReads.length,beforeHidden,'Hidden Timeline has no background state polls');
+ state.revision++;
+ await evaluate('window.dispatchEvent(new Event("s3f-editor-visible"));window.s3fTimelineLoad()');
+ assert.equal(stateReads.at(-1),200,'Showing the editor checks for changed saved state');
+ await evaluate('delete window.s3fFolderEditorVisible');
+ console.log('PASS: conditional Timeline reads, shared in-flight loading and paused hidden polling');
 
  // A lost module must surface an error before initialize() can run. Retry is
  // outside the inert editor, and retains the browser draft through recovery.

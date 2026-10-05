@@ -24,7 +24,7 @@ const fixture=()=>({schema:'sam3d-funscript/1',metadata:{source:{path:'neutral.m
 function harness(t) {
     const original=new Map(['location','document','window','BroadcastChannel','fetch','setTimeout','clearTimeout'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
     const channels=[],state={revision:1,output:'fixture',project:fixture()};
-    let beforeRead, beforePost, posts=0, downloads=[], nextTimer=0;const timers=new Map();
+    let beforeRead, beforePost, posts=0, downloads=[], nextTimer=0;const timers=new Map(),reads=[];
     globalThis.location={search:'?session='+ 'a'.repeat(32)};
     globalThis.document={getElementById:()=>null};
     globalThis.window={addEventListener:()=>{}};
@@ -37,7 +37,10 @@ function harness(t) {
             if(body.revision!==state.revision)return new Response('Another editor changed this project.',{status:409});
             state.revision++;state.project=body.project;return Response.json({revision:state.revision});
         }
-        await beforeRead?.();return Response.json(structuredClone(state));
+        await beforeRead?.();const etag='"revision-'+state.revision+'"';
+        const unchanged=options.headers?.['If-None-Match']===etag;
+        reads.push({etag:options.headers?.['If-None-Match'],status:unchanged?304:200});
+        return unchanged?new Response(null,{status:304}):Response.json(structuredClone(state),{headers:{ETag:etag}});
     };
     t.after(()=>{for(const [key,descriptor]of original)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];});
     function editor(options={}){
@@ -46,8 +49,24 @@ function harness(t) {
             downloadDraft:json=>{downloads.push(JSON.parse(json))},waiting:()=>{project=null},...options});
         return {session,channel:channels.at(-1),messages,recoveries,get project(){return project}};
     }
-    return {state,editor,downloads,timers,async retry(){const [id,timer]=timers.entries().next().value;timers.delete(id);await timer.callback();},get posts(){return posts},set beforeRead(fn){beforeRead=fn},set beforePost(fn){beforePost=fn}};
+    return {state,editor,downloads,timers,reads,async retry(){const [id,timer]=timers.entries().next().value;timers.delete(id);await timer.callback();},get posts(){return posts},set beforeRead(fn){beforeRead=fn},set beforePost(fn){beforePost=fn}};
 }
+
+test('Unchanged drafts revalidate without a project body; changed curves and recovery still load',async t=>{
+    const h=harness(t),validations=[];let unavailable=false;
+    const a=h.editor({validate:async project=>{validations.push(project);return unavailable?'Different timeline source':null;}});
+    await a.session.load();const original=a.project;
+    await window.s3fUpdate();
+    assert.equal(h.reads.at(-1).status,304);assert.equal(a.project,original);assert.equal(validations.at(-1),original);
+    h.state.revision++;h.state.project.scripts.L0.actions[0].pos=61;
+    await window.s3fUpdate();assert.equal(h.reads.at(-1).status,200);assert.equal(a.project.scripts.L0.actions[0].pos,61);
+    unavailable=true;await window.s3fUpdate();assert.equal(a.project,null,'Timeline ownership is checked even after a 304');
+    unavailable=false;await window.s3fUpdate();assert.equal(h.reads.at(-1).status,200);assert.equal(a.project.scripts.L0.actions[0].pos,61);
+    changeCurve(a,42);await a.session.flush();await window.s3fUpdate();
+    assert.equal(h.reads.at(-1).status,200,'Saves invalidate the accepted server ETag');
+    await window.s3fUpdate();assert.equal(h.reads.at(-1).status,304);
+    assert.equal(a.project.scripts.L0.actions[0].pos,42);
+});
 
 const changeCurve=(editor,value)=>{editor.project.scripts.L0.actions[0].pos=value;editor.session.changed()};
 

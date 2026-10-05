@@ -2,13 +2,213 @@
 
 The standalone exporter collects video metadata and completed **saved Main** scripts from registered Folder workspaces. Run it alongside ComfyUI: it reads saved JSON and video file information, without decoding videos, loading models, modifying the library or restarting the server. Build a new snapshot later to collect clips that finish in the meantime.
 
+## Sync new and updated content
+
+**Folder tools → Hugging Face → Sync to Hugging Face** saves current edits, then
+uploads scripts/metadata using the selected mode and backs up all library videos
+and associated audio encrypted. The confirmed key is required before either step
+starts. Public mode leaves scripts/metadata public; Encrypted category keeps that
+category's scripts/metadata encrypted. This does not establish a permanent privacy
+policy for other categories. Category and review filters never restrict video backup.
+
+Repeat clicks compare content and skip unchanged uploads. Public files are compared
+with the remote manifest by SHA-256; rebuilding a snapshot timestamp alone does not
+make another commit. Changed public files and indexes are updated in place.
+Encrypted scripts use incremental snapshots as described below. Videos retain their
+existing per-file retry receipts. Progress reports uploaded and unchanged counts.
+If media fails after scripts finish, that success remains visible and retry skips
+already completed content. Local checks and the video-only action are under
+**Local checks / separate video sync**. No upload runs automatically.
+
+## Encrypt an entire category
+
+In **Folder tools → Hugging Face**, choose **Scripts & metadata → Encrypted category**, then
+choose your main category and enter your own encryption key twice. The category is
+remembered for this workspace; the key starts empty in a new tab. Once confirmed,
+the key is remembered in that tab, including refreshes. This includes that category and every subfolder, using
+the exact main folder name: `September` does not include `September extra`.
+Temporary Civitai downloads follow their selected destination category.
+
+The encrypted bundle contains **all exported information**: funscripts, category
+names and paths, video IDs, tags, ratings, indexes, catalogs, the snapshot manifest
+and license. It uses the usual saved Main export rules. The script snapshot excludes videos;
+the main Sync action runs encrypted video backup afterward. Private notes and credentials are
+excluded from both actions. Existing source files are never encrypted
+in place or replaced.
+
+- **Simulate locally · no upload** builds a temporary snapshot from the saved data,
+  encrypts it, verifies decryption and checksums, then removes the temporary files.
+  It does not save unsaved editor changes, use HF credentials, contact Hugging Face
+  or change the last successful upload link.
+- **Sync to Hugging Face** saves current edits and verifies the encrypted script
+  update before publishing it, followed by encrypted video backup. The script
+  step uploads only new ciphertext, a generic README under `bundles/`, and an
+  encrypted-file manifest.
+  Use the same repository as your ordinary dataset, an existing encrypted dataset,
+  or an empty repository. Encrypted uploads preserve the public catalog, scripts
+  and main README; ordinary uploads preserve encrypted bundles and their manifest.
+  Older encrypted repositories are supported. New repositories are public;
+  existing private encrypted repositories retain their visibility.
+
+The first script sync for a repository, category and key creates a full encrypted
+baseline. Later syncs upload only changed files, with an encrypted pointer to the
+previous bundle; unchanged syncs create no bundle or commit. Category metadata,
+checksums, file names and the pointer stay inside encryption. Ciphertext still uses
+fresh random salts, nonces and opaque bundle names. Keep earlier bundles: newer
+snapshots reuse them. Existing standalone uploads stay valid. The first sync after
+upgrading or losing script receipts creates a new baseline; it does not delete old
+bundles. Keep `dataset_uploads/*-scripts-*.json` alongside the video receipts.
+Changing the key creates a separate baseline. Receipts never store the key or a
+fast password hash. Completed script syncs survive later media failures.
+Category names never enter remote filenames or commit messages. On a public repo,
+the repository name, encrypted file sizes, bundle count and commit times are still
+visible. Encryption cannot revoke copies or history of previously public data.
+Choose a repository name that does not disclose information you want hidden.
+
+Keep your key separately: it is sent to your ComfyUI server for the requested
+operation, held in memory, and never saved to job settings, workflow files or HF.
+Use a trusted connection to your server. The password inputs stay masked, and
+repeated simulations or uploads reuse the confirmed key. It is stored only in
+browser `sessionStorage` for this workspace, not persistent `localStorage`.
+**Forget key** clears both fields and the session copy; replacing a key requires
+confirmation again. If session storage is unavailable, the key stays in the open
+page but cannot survive a refresh. Keys must contain 16–1024 UTF-8 bytes; use a long random key or
+passphrase. Spaces are significant. Losing the key means the bundle cannot be
+recovered. Public mode still applies to the whole workspace for scripts/metadata; videos
+remain encrypted. Encrypted category applies to the selected operation, not a
+permanent category privacy policy.
+
+Install optional dependencies with `python -m pip install -r requirements-dataset.txt`
+in the ComfyUI environment. Restart the backend and reload the workspace after
+installing this feature. A backend without encryption support cannot enable the
+encrypted action. No upload or migration runs automatically.
+
+To try a completely isolated **synthetic** demonstration with no user dataset,
+login or network access:
+
+```bash
+python scripts/funscript_dataset.py demo-encryption
+```
+
+It invents two categories, exports only one, verifies encryption/decryption and
+unchanged source files, lists the files that would be uploaded, and removes all
+temporary artifacts. Its test key is generated for this demonstration only and
+is not printed or retained.
+
+To decrypt a downloaded bundle into a new directory, using the same project and
+optional dependencies:
+
+```bash
+python scripts/funscript_dataset.py decrypt downloaded-bundle.s3fenc \
+  --output /path/to/new-decrypted-snapshot
+```
+
+The command prompts for the key without echoing it. It authenticates the entire
+bundle and verifies the manifest before creating output files. A wrong key,
+damaged bundle or unexpected archive path fails before any files are extracted.
+After decryption, the ordinary dataset format and lookup contract below apply.
+
+The CLI also supports `build --category MAIN_CATEGORY`, `encrypt SNAPSHOT --output
+NEW_ENCRYPTED_DIRECTORY`, and `publish-encrypted ENCRYPTED_DIRECTORY --repo
+account/dataset`. Encryption prompts for a key and confirmation; no secret belongs
+in command arguments. `encrypt` creates a separate copy and does not upload.
+
+The v1 format uses [AES-256-GCM authenticated encryption](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
+with a fresh 16-byte salt and 12-byte nonce for every bundle. A 32-byte key is
+derived with [scrypt](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#scrypt)
+(`N=131072`, `r=8`, `p=1`). The authenticated header is `S3FENC1\n`, salt, nonce;
+the remaining bytes are encrypted ZIP data followed by the 16-byte GCM tag.
+Snapshots are limited to 512 MiB of expanded content. The public
+`encrypted-manifest.json` uses schema `s3f-encrypted-funscripts/1` and lists only
+encrypted bundle paths and their SHA-256 checksums, plus `bundles/README.md`.
+Older manifests using the root README are migrated on the next upload without
+changing previous encrypted bundles.
+Uploads use an explicit file allowlist and the inspected HF parent commit.
+
+To restore an incremental script snapshot, download its latest bundle and keep
+its earlier bundles alongside it. The current decrypt command resolves and
+verifies the chain before writing any restored files. Alternatively, let it fetch
+only required encrypted bases at the saved upload commit:
+
+```bash
+python scripts/funscript_dataset.py decrypt LATEST.s3fenc --output restored \
+  --repo account/dataset --revision COMMIT
+```
+
+The key is entered locally and is never sent to HF. Authentication uses the existing
+HF login when the repository is private. Old complete snapshots still decrypt alone.
+
 ## Upload from the Folder workspace
 
-Open **Folder tools → Hugging Face**, enter `account/dataset`, and click **Upload to Hugging Face**. The server uses its existing Hugging Face login or `HF_TOKEN`; credentials are never stored in the workflow. The repository is remembered for this workspace. A backend restart and workspace reload are needed after installing or updating the exporter. Older running backends cannot upload the new video metadata, so the button stays disabled until restart.
+Open **Folder tools → Hugging Face**, enter `account/dataset`, and click **Sync to Hugging Face**. The server uses its existing Hugging Face login or `HF_TOKEN`; credentials are never stored in the workflow. The repository is remembered for this workspace. A backend restart and workspace reload are needed after installing or updating the exporter. Older running backends cannot upload the new video metadata, so the button stays disabled until restart.
 
 The button saves the current clip's review metadata and Motion Studio edits, then builds and uploads in a background worker. Progress and the last successful dataset link survive closing the workspace. Other clips remain available for review. Only one upload can run per ComfyUI output store. Restarting the server interrupts an active upload; check the dataset before retrying.
 
-The scope is this registered workspace and **all its subfolders**, regardless of the visible Subfolder, Show, Quality and Find filters. Video tags (including their sources), categories and Audio sync are included even without a funscript. Available scripts include intensity, quality and review status. Videos and private notes are excluded. Review status is automatic: approved scripts stay approved, and unreviewed scripts stay drafts. Editing an approved Main curve makes the changed result a draft until it is approved again. Older saved all-drafts settings are ignored. Changes saved after the snapshot starts need another upload. Processing and tagging do not publish automatically.
+The scope is this registered workspace and **all its subfolders**, regardless of the visible Subfolder, Show, Quality and Find filters. Video tags (including their sources), categories and Audio sync are included even without a funscript. Available scripts include intensity, quality and review status. Videos are handled by the following encrypted backup step; private notes are excluded. Review status is automatic: approved scripts stay approved, and unreviewed scripts stay drafts. Editing an approved Main curve makes the changed result a draft until it is approved again. Older saved all-drafts settings are ignored. Changes saved after the snapshot starts need another upload. Processing and tagging do not publish automatically.
+
+## Video backup: always encrypted
+
+The main **Sync to Hugging Face** button includes encrypted video backup. For a
+separate backup, open **Local checks / separate video sync → Sync videos only · encrypted**. It uses
+the same repository and session key as encrypted script uploads. The **Scripts &
+metadata** access choice and its main-category selection apply only to scripts
+and metadata; there is no unencrypted video mode.
+
+The video action scans the entire registered library, including all subfolders,
+temporary downloads, set-aside/skipped clips and videos without scripts or Civitai
+IDs. It includes the originals, completed alternate videos compatible with those
+originals, and separate FLAC files for default or classified Foley takes. These audio
+files link to the original video and shared scripts; categories do not duplicate the video.
+Original embedded audio is encrypted with its video. Masks, reference images,
+unfinished renders and private review notes are not included. Missing generated
+files are reported; they are not silently treated as uploaded.
+
+The separate video-only action does not approve scripts, change category assignments, or save current
+script edits. **Check videos locally** encrypts and verifies the files without
+contacting HF. Neither action changes the source video. No upload starts merely
+by opening the panel.
+
+Each video or Foley audio file is a separate opaque `bundles/<random>.s3fenc` file. Its filename,
+category, original/alternate/Foley relationship and Civitai ID are encrypted inside
+it. Public files and earlier bundles remain in the repository. The public
+`encrypted-manifest.json` lists only opaque paths and ciphertext checksums.
+Repository observers can still see sizes, counts and commit times.
+
+Encryption, authentication checks and publication use bounded memory; a video may
+be up to 63 GiB. Temporary disk space holds a batch of up to ten files or roughly
+512 MiB, whichever is reached first; a single larger file occupies its own batch.
+Completed batches are checkpointed locally. Retry uses these receipts, the current
+source fingerprint and the remote encrypted manifest to skip unchanged files
+already uploaded with this key. Changing the key or source uploads a new bundle.
+Keep `dataset_uploads/*-videos-*.json` for incremental retries. Receipts never store
+the key; their key check is protected with scrypt. Deleting a local clip does not
+delete its uploaded backup.
+
+The progress display distinguishes files checked, newly uploaded and already on
+HF. A failed or interrupted run retains committed batches; retry continues with
+the remaining files. The last successful result shows its commit ID and a
+**Download encrypted video index** link. Decrypt this small bundle first to get
+`videos.json`, which maps private filenames, Civitai IDs and version kinds to
+opaque video bundles. Its contents are encrypted with the same key. The public
+manifest's `video_indexes` list locates these lookup bundles without revealing
+their contents; later script uploads preserve them.
+
+Download the wanted opaque bundle and use the existing command:
+
+```bash
+python scripts/funscript_dataset.py decrypt downloaded.s3fenc --output restored-video
+```
+
+The command recognizes video indexes (`S3FIDX1\n` plus the same encrypted header,
+with JSON plaintext), videos and older script snapshots. For a video, it prompts
+for the key, verifies authentication and SHA-256, then exposes
+`video.<extension>` and `metadata.json` in a new directory. The metadata identifies
+the original name and script owner. The video format starts with `S3FVID1\n`, a
+16-byte salt and 12-byte nonce, followed by AES-256-GCM ciphertext and a 16-byte
+tag. The complete header is authenticated. Scrypt uses the same settings as script
+bundles. The plaintext is a four-byte big-endian metadata length, JSON metadata,
+then unchanged video bytes. Decryption follows the library's requirement to
+[authenticate before using decrypted data](https://cryptography.io/en/latest/hazmat/primitives/symmetric-encryption/#cryptography.hazmat.primitives.ciphers.modes.GCM).
 
 ## Build locally
 
@@ -36,7 +236,7 @@ python scripts/funscript_dataset.py check /path/to/new-dataset-snapshot
 
 ## Publish to Hugging Face
 
-The dataset card and included LICENSE specify **GPL-3.0**. Source videos are not included in that license or in the upload. The Hub's license identifier is documented in its [license list](https://huggingface.co/docs/hub/repositories-licenses).
+The dataset card and included LICENSE specify **GPL-3.0**. The public script license does not cover source videos; video backups are encrypted separately. The Hub's license identifier is documented in its [license list](https://huggingface.co/docs/hub/repositories-licenses).
 
 The `publish` command uses the optional `huggingface_hub` package, your existing Hugging Face login or `HF_TOKEN`. It never writes a token into the export or workflow. If needed, install the package in your environment and use `hf auth login` locally.
 
@@ -109,3 +309,10 @@ Tags are suggestions and author labels, independent of `review_status`, quality,
 Audio sync and intensity. Tagging never validates a draft. No frames, raw prompts,
 private notes or model credentials are included. Tag changes appear on the next
 explicit dataset export/upload; tagging does not upload by itself.
+
+
+### Foley classifications
+
+`category_paths` includes the physical category and any Foley categories. `original_category_paths` identifies the physical classification. `foley_variants` binds each extra category to an audio descriptor (`id`, `category_paths`, `categories_updated_at`, `path`, `sha256`, duration and generation metadata). The existing nullable `foley` remains the independent default soundtrack. Script variants and audio classifications share the video key and the same script files. An empty variant category list records removal; it has no audio asset. A category-only snapshot includes only matching classifications and uses their audio as `foley` when the original category is outside that scope.
+
+Encrypted video backups store Foley as `audio.flac` in the existing authenticated media container, with `video_owner` and `script_owner` linking it to the original clip. Existing video-only containers and older muxed Foley backups can still be decrypted. Earlier HF backups are retained; new Foley backups upload audio rather than duplicate video streams.

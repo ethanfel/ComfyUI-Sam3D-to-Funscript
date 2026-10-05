@@ -34,7 +34,7 @@ const mime={'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript'
 const server=http.createServer(async(req,res)=>{
  const url=new URL(req.url,'http://localhost');
  if(url.pathname==='/'){res.setHeader('Content-Type','text/html');res.end(parentHtml);return;}
- if(url.pathname==='/sam3d_funscript/reference-capabilities'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({sam3_mask_seed:seedCapabilities?1:0,automatic_scenes:automaticCapabilities?1:0,automatic_stabilization:1,similarity_stabilization:1,orientation_stabilization:orientationCapabilities?1:0,timeline_scope:1,tracking_splits:splitCapabilities?1:0,keyframes:referenceCapabilities?1:0,timeline_stabilize:trackCapabilities?1:0,reference_masks:maskCapabilities?1:0,mask_anchors:meshCapabilities?1:0}));return;}
+ if(url.pathname==='/sam3d_funscript/reference-capabilities'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({sam3_mask_seed:seedCapabilities?1:0,automatic_scenes:automaticCapabilities?1:0,automatic_stabilization:1,similarity_stabilization:1,orientation_stabilization:orientationCapabilities?1:0,timeline_scope:1,tracking_splits:splitCapabilities?1:0,keyframes:referenceCapabilities?1:0,timeline_stabilize:trackCapabilities?1:0,reference_masks:maskCapabilities?1:0,mask_anchors:meshCapabilities?1:0,image_motion:1}));return;}
  if(url.pathname==='/sam3d_funscript/mask-seed-models'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(seedModels));return;}
  if(url.pathname==='/test/reference-save'){let body='';for await(const part of req)body+=part;referenceSaved=JSON.parse(body);res.end('{}');return;}
  if(url.pathname==='/sam3d_funscript/reference/neutral-reference'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(referenceState));return;}
@@ -973,6 +973,40 @@ try{
  console.log('Fractional scene replacement and recovered draft: same display row, exact shared edges, existing completed regions unchanged');
  }
 
+ {
+ // Image tracking can be authored in the same region and survives Apply/reload.
+ await clickRegion('previous-scene');
+ await page.evaluate(`document.querySelector('#timelineUnit').value='frames';document.querySelector('#timelineUnit').dispatchEvent(new Event('change'));document.querySelector('#goTime').value=0;document.querySelector('#seekTime').click()`);
+ await until(()=>page.evaluate('!document.querySelector("#source").seeking&&document.querySelector("#source").readyState>=2'),'image seed frame');
+ await page.evaluate(`document.querySelector('#trackingMethod').value='image_motion';document.querySelector('#trackingMethod').dispatchEvent(new Event('change'))`);
+ assert.equal(await page.evaluate('document.querySelector("#trackingSettings").hidden'),true);
+ assert.equal(await page.evaluate('document.querySelector("#imageMotionSettings").hidden'),false);
+ assert.equal(await page.evaluate('document.querySelector("#imageMotionGap").value'),'repeat');
+ await page.evaluate(`document.querySelector('#imageMotionBackend').value='flow';document.querySelector('#imageMotionBackend').dispatchEvent(new Event('change'));document.querySelector('#imageMotionTool').value='target_region';document.querySelector('#imageMotionTool').dispatchEvent(new Event('change'));document.querySelector('#sourceCanvas').scrollIntoView({block:'center'})`);
+ await wait(300);
+ const mark=await page.evaluate(`(()=>{const r=document.querySelector('#sourceCanvas').getBoundingClientRect(),scale=Math.min(r.width/160,r.height/120),x=r.x+(r.width-160*scale)/2,y=r.y+(r.height-120*scale)/2;return {x:x+40*scale,y:y+30*scale,x2:x+85*scale,y2:y+80*scale}})()`);
+ await page.call('Input.dispatchMouseEvent',{type:'mousePressed',x:mark.x,y:mark.y,button:'left',clickCount:1});
+ await page.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:mark.x2,y:mark.y2,button:'left',buttons:1});
+ await page.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:mark.x2,y:mark.y2,button:'left',clickCount:1});
+ assert.match(await page.evaluate('document.querySelector("#imageMotionStatus").textContent'),/Reference at 0.000/);
+ await page.evaluate('document.querySelector("#apply").click()');
+ await until(()=>page.evaluate('document.querySelector("#apply").textContent.includes("Applied")'),'image motion saved');
+ const imageRegion=state.plan.tracking.find(r=>r.id==='previous-scene');
+ assert.equal(imageRegion.method,'image_motion');assert.equal(imageRegion.image_motion.backend,'flow');
+ imageRegion.image_motion.target.forEach((v,i)=>assert.ok(Math.abs(v-[40,30,45,50][i])<1));
+ assert.equal(imageRegion.image_motion.seed_ms,0);
+ assert.equal(imageRegion.image_motion.gap_mode,'repeat');
+ assert.equal(imageRegion.image_motion.max_gap_ms,1500);
+ await page.evaluate(`document.querySelector('#imageMotionGap').value='hold';document.querySelector('#imageMotionGap').dispatchEvent(new Event('change'))`);
+ assert.equal(await page.evaluate('document.querySelector("#imageMotionMaxGap").disabled'),true);
+ await page.evaluate(`document.querySelector('#imageMotionGap').value='repeat';document.querySelector('#imageMotionGap').dispatchEvent(new Event('change'));document.querySelector('#imageMotionMaxGap').value=900;document.querySelector('#imageMotionMaxGap').dispatchEvent(new Event('change'))`);
+ // Changing measurements must keep the marks and original reference time.
+ await page.evaluate(`document.querySelector('#imageMotionSignal').value='rotation';document.querySelector('#imageMotionSignal').dispatchEvent(new Event('change'));document.querySelector('#apply').click()`);
+ await until(()=>page.evaluate('document.querySelector("#apply").textContent.includes("Applied")'),'image measurement saved');
+ assert.deepEqual(state.plan.tracking.find(r=>r.id==='previous-scene').image_motion.target,imageRegion.image_motion.target);
+ assert.equal(state.plan.tracking.find(r=>r.id==='previous-scene').image_motion.max_gap_ms,900);
+ console.log('Image motion: tracker selection, target drag, seed clock, measurement change and saved plan');
+ }
  assert.equal(errors.length,0,JSON.stringify(errors));
  console.log(JSON.stringify({checks:['cut-menu split of both lanes, reference and mask preservation, independent right-side edits, atomic Undo, lock protection, S shortcut and reload','tracking-only action without pose regions','progress and cancel beside Track region','automatic stabilized preview','reference-only processing preserves motion and selection','tracking action lock protection and backend capability check','compact desktop and narrow stabilization controls','multiple reference keyframes in both editors','offline mode saved per region','reference navigation before first tracking','numbered point identities and keyframe removal/undo','neutral source playback','hour timeline zoom','apply feedback and parent ack','tracking regions and anchors','locks','overlap rejection','first-frame point picking','start edits clear stale points','undo','seek without accidental move','explicit resize and split','isolate selection into independent region','shift-drag selection','selected processing and result link','stale edit rejection','older draft recovered after reload','trimmed original-clock navigation','narrow layout','hard-cut scan preserves regions','cut navigation and shot selection','snapped guide seeking','subtle guides can be hidden','portrait aspect and full-frame filmstrip','wide and centered layouts','draggable preview columns and heights','thumbnail/lane/overview sizing','keyboard divider resize','layout persistence without plan edits','full-screen entry and exit','fit video/reset layout','old workflow bridge recovery message','source frame ruler default','exact frame go-to and stepping','keyboard In/Out without dragging','last frame selection with exclusive Out','frame snapping during ruler scrubbing','frame selections saved as original timestamps','typing does not trigger transport','clickable cut markers and keyboard boundary marks','Shift-click cut range in both directions','before/after and double-click shot selection','make tracking zone preserves anchors','locked region rejects cut split','make independent stabilization zone','Escape, hidden guides and refreshed scan clear cut selection','cut action panel fits narrow views','tools beside preview without pushing filmstrip','narrow tools below timeline','detailed anchor search and short main list','detailed extra tracks survive general toggles','detailed anchors save reload and lock','frame steps hold image until latest decoded frame','saved stabilized clip discovery without rerun','original/stabilized frame-aligned switching and stepping','point edits use original frame','stale render labeling','playback leaves stabilization at its end','held-frame counts and warnings','gap navigation and tracked-point overlay'],apiRequests,errors},null,2));
 }finally{for(const socket of sockets)socket.close();chrome.kill('SIGTERM');server.closeAllConnections();await new Promise(r=>server.close(r));fs.rmSync(temporary,{recursive:true,force:true});}

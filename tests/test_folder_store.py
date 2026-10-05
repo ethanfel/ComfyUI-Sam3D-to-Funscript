@@ -14,6 +14,160 @@ import numpy as np
 
 
 class FolderStoreTests(unittest.TestCase):
+    def test_candidate_can_return_to_manual_pool_without_becoming_ignored(self):
+        from test_draft_quality import automatic_draft
+        entry=self.listing['entries'][0];clip=entry['id'];self.edited(entry)
+        self.store.review(self.folder,clip,3,'Keep this note',tags=['dancing'])
+        draft=automatic_draft();self.store.record_auto_quality(self.folder,clip,draft)
+        self.assertEqual(self.store.entry(self.folder,clip)[0]['review_pool'],'candidate')
+        saved=self.store.editors.path(entry['editor_session']).read_bytes()
+        signature=self.store.entry(self.folder,clip)[0]['auto_quality']['signature']
+        with self.assertRaises(PlanConflict):self.store.defer_candidate(self.folder,clip,'stale')
+        result=self.store.defer_candidate(self.folder,clip,signature)['entries'][0]
+        self.assertEqual((result['review_pool'],result['status'],result['quality'],result['note']),('manual','pending',3,'Keep this note'))
+        self.assertIn('dancing',result['tags'])
+        self.assertEqual(self.store.editors.path(entry['editor_session']).read_bytes(),saved)
+        self.store.record_auto_quality(self.folder,clip,draft)
+        self.assertEqual(FolderStore(self.store.root).entry(self.folder,clip)[0]['review_pool'],'manual','Reanalysis and reload must not reintroduce a declined draft')
+        source=draft['timeline']['sources'][0];source['id']='newer'
+        draft['timeline']['latest']={'region:one':'newer'};draft['timeline']['main']['L0']['regions'][0]['source']='newer'
+        self.store.record_auto_quality(self.folder,clip,draft)
+        self.assertEqual(self.store.entry(self.folder,clip)[0]['review_pool'],'candidate','A genuinely new automatic result may qualify again')
+
+    def test_auto_quality_is_separate_and_only_updates_its_owned_tag(self):
+        from test_draft_quality import automatic_draft
+        from sam3d_funscript.draft_quality import CLEAN_TAG
+        entry=self.listing['entries'][0];clip=entry['id']
+        self.edited(entry)
+        self.store.review(self.folder,clip,4,'Keep my review',tags=['dancing'])
+        self.store.approve(self.folder,clip,self.store.editors.read(entry['editor_session'])['revision'])
+        state=self.store.read(self.folder);state['decisions'][clip]['tag_sources']={'civitai':['outdoors'],'local':['woman']};self.store.write(state)
+        editor=self.store.editors.path(entry['editor_session']).read_bytes();script=(self.videos/'a.funscript').read_bytes()
+        self.store.record_auto_quality(self.folder,clip,automatic_draft())
+        saved=self.store.entry(self.folder,clip)[0]
+        self.assertEqual((saved['quality'],saved['note'],saved['status']),(4,'Keep my review','approved'))
+        self.assertEqual(saved['auto_quality']['level'],5)
+        self.assertEqual(set(saved['tags']),{CLEAN_TAG,'outdoors','woman','dancing'})
+        self.store.record_auto_quality(self.folder,clip,None)
+        self.assertEqual(set(self.store.entry(self.folder,clip)[0]['tags']),{'outdoors','woman','dancing'})
+        self.store.record_auto_quality(self.folder,clip,automatic_draft())
+        self.store.review(self.folder,clip,4,'Keep my review',tags=['dancing','outdoors','woman'])
+        self.store.record_auto_quality(self.folder,clip,automatic_draft())
+        self.assertNotIn(CLEAN_TAG,self.store.entry(self.folder,clip)[0]['tags'],'Explicit user removal stays respected')
+        self.assertEqual(self.store.editors.path(entry['editor_session']).read_bytes(),editor)
+        self.assertEqual((self.videos/'a.funscript').read_bytes(),script)
+
+    def test_assess_saved_draft_no_inference_and_concurrent_save_guard(self):
+        from test_draft_quality import automatic_draft
+        from sam3d_funscript.folder_store import ACTIVE,suggest_quality
+        entry=self.listing['entries'][0];clip=entry['id'];self.store.open(self.folder,clip)
+        path=self.store.editors.path(entry['editor_session'])
+        project=automatic_draft();project['timeline']['sources'][0]['data']['metadata']['automatic_candidate']={}
+        path.write_text(json.dumps({'project':project,'revision':2}))
+        before=path.read_bytes()
+        with patch.object(self.store,'scan',side_effect=AssertionError('No full scan')):
+            self.assertEqual(self.store.assess_saved_draft(self.folder,clip)['auto_quality']['level'],5)
+        self.assertEqual(path.read_bytes(),before)
+        with patch.dict(ACTIVE,{entry['timeline']:'running'}),self.assertRaises(PlanConflict):
+            self.store.assess_saved_draft(self.folder,clip)
+        def edit_during_assessment(project):
+            path.write_text(json.dumps({'project':project,'revision':3}))
+            return suggest_quality(project)
+        with patch('sam3d_funscript.folder_store.suggest_quality',side_effect=edit_during_assessment),self.assertRaises(PlanConflict):
+            self.store.assess_saved_draft(self.folder,clip)
+
+    def saved_source_choice(self, entry):
+        from test_draft_quality import automatic_draft,add_alternative
+        self.store.open(self.folder,entry['id'])
+        editor=self.store.editors.read(entry['editor_session']);project=automatic_draft()
+        project['metadata']['source']=editor['project']['metadata']['source']
+        project['timeline']['sources'][0]['data']['metadata']['automatic_candidate']['score']=.7
+        rival=add_alternative(project,score=.95)
+        for a in rival['data']['scripts']['L0']['actions']:a['pos']=100-a['pos']
+        return self.store.editors.save(entry['editor_session'],project,editor['revision'])
+
+    def test_saved_draft_check_reselects_and_saves_recoverable_main_without_scan(self):
+        entry=self.listing['entries'][0];clip=entry['id'];before=self.saved_source_choice(entry)
+        self.store.review(self.folder,clip,4,'My review',tags=['dancing'])
+        with patch.object(self.store,'scan',side_effect=AssertionError('No full scan')):
+            result=self.store.assess_saved_draft(self.folder,clip)
+        self.assertTrue(result['main_updated'])
+        self.assertEqual(result['revision'],before['revision']+1)
+        self.assertEqual(result['auto_quality']['anchors'],['right hand'])
+        saved=self.store.editors.read(entry['editor_session'])
+        self.assertEqual(saved['project']['timeline']['main']['L0']['regions'][0]['source'],'alternative')
+        self.assertNotEqual(saved['project']['scripts'],before['project']['scripts'])
+        versions=self.store.versions(self.folder,clip)
+        self.assertEqual(len(versions),1)
+        self.assertEqual(self.store.version(self.folder,clip,versions[0]['id'])['scripts'],before['project']['scripts'])
+        updated=self.store.entry(self.folder,clip)[0]
+        self.assertEqual((updated['quality'],updated['note']),(4,'My review'))
+        self.assertIn('dancing',updated['tags'])
+        self.assertFalse(self.store.assess_saved_draft(self.folder,clip)['main_updated'])
+        self.assertEqual(len(self.store.versions(self.folder,clip)),1)
+        self.assertEqual(self.store.editors.read(entry['editor_session'])['revision'],saved['revision'])
+        self.assertFalse((self.videos/'a.funscript').exists(),'Analysis cannot approve or export')
+
+    def test_saved_draft_check_preserves_approved_audio_and_declined_clips(self):
+        entry=self.listing['entries'][0];clip=entry['id']
+        for decision in ({'status':'approved'},{'status':'ignored'},{'audio_sync':True},{'curation':{'state':'manual'}}):
+            state=self.store.read(self.folder);state['decisions'][clip]={};self.store.write(state)
+            before=self.saved_source_choice(entry)
+            state=self.store.read(self.folder);state['decisions'][clip]=decision;self.store.write(state)
+            with self.subTest(decision=decision):
+                result=self.store.assess_saved_draft(self.folder,clip)
+                self.assertFalse(result['main_updated'])
+                self.assertEqual(self.store.editors.read(entry['editor_session']),before)
+                self.assertEqual(self.store.versions(self.folder,clip),[])
+
+    def test_strong_near_tie_enters_review_without_changing_main_or_human_review(self):
+        from test_draft_quality import automatic_draft,add_alternative
+        entry=self.listing['entries'][0];clip=entry['id'];self.store.open(self.folder,clip)
+        path=self.store.editors.path(entry['editor_session']);project=automatic_draft()
+        primary=project['timeline']['sources'][0]['data']['metadata']['automatic_candidate']
+        primary.update(score=.9221,review=['Person crops overlap; inspect subject assignment'])
+        rival=add_alternative(project,'pelvis',.9095);rival['data']['config']['target_person']=1
+        for action in rival['data']['scripts']['L0']['actions']:action['pos']=100-action['pos']
+        path.write_text(json.dumps({'project':project,'revision':2}));before=path.read_bytes()
+        state=self.store.read(self.folder)
+        state['decisions'][clip]={'quality':3,'note':'Keep my review','auto_tags':'complete','auto_quality':{'version':4,'level':4,'main_ready':True,'selection_clear':False,'scenes':1}}
+        self.store.write(state)
+        self.assertEqual(self.store.entry(self.folder,clip)[0]['review_pool'],'manual')
+        result=self.store.assess_saved_draft(self.folder,clip)
+        self.assertFalse(result['main_updated']);self.assertEqual(path.read_bytes(),before)
+        saved=self.store.entry(self.folder,clip)[0]
+        self.assertEqual((saved['review_pool'],saved['quality'],saved['note']),('candidate',3,'Keep my review'))
+        self.assertFalse(saved['auto_quality']['clean']);self.assertTrue(saved['auto_quality']['review_notes'])
+
+    def test_approval_during_assessment_prevents_source_reselection(self):
+        from sam3d_funscript.draft_quality import suggest_quality
+        entry=self.listing['entries'][0];clip=entry['id'];before=self.saved_source_choice(entry)
+        def approve_during_assessment(project):
+            state=self.store.read(self.folder);state['decisions'][clip]={'status':'approved'};self.store.write(state)
+            return suggest_quality(project)
+        with patch('sam3d_funscript.folder_store.suggest_quality',side_effect=approve_during_assessment),self.assertRaises(PlanConflict):
+            self.store.assess_saved_draft(self.folder,clip)
+        self.assertEqual(self.store.editors.read(entry['editor_session']),before)
+
+    def test_old_rating_only_client_cannot_change_main(self):
+        entry=self.listing['entries'][0];before=self.saved_source_choice(entry)
+        result=self.store.assess_saved_draft(self.folder,entry['id'],select_sources=False)
+        self.assertFalse(result['main_updated'])
+        self.assertEqual(self.store.editors.read(entry['editor_session']),before)
+
+    def test_audio_sync_does_not_receive_visual_curve_rating_single_or_bulk(self):
+        from test_draft_quality import automatic_draft
+        from sam3d_funscript.draft_quality import CLEAN_TAG
+        a,b=self.listing['entries']
+        for entry in (a,b):self.store.record_auto_quality(self.folder,entry['id'],automatic_draft())
+        self.store.review(self.folder,a['id'],audio_sync=True)
+        result=self.store.review_audio_sync(self.folder,[b['id']],True)
+        self.assertEqual(next(e for e in result['listing']['entries'] if e['id']==b['id'])['auto_quality']['level'],0)
+        for entry in (a,b):
+            self.store.record_auto_quality(self.folder,entry['id'],automatic_draft())
+            saved=self.store.entry(self.folder,entry['id'])[0]
+            self.assertEqual(saved['auto_quality']['level'],0);self.assertNotIn(CLEAN_TAG,saved['tags'])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name); self.videos = self.base/'videos'; self.videos.mkdir()

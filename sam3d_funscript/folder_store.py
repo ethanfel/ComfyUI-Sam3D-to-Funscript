@@ -5,6 +5,7 @@ import os
 import copy
 import uuid
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ from .reference import atomic_json, source_info
 from .clip_tags import tag_fields, edit_tags, normalize_tags
 from .video import fingerprint
 from .folder_review import preset_settings, subfolder_name, review_issues
+from .draft_quality import suggest_quality, reselect_main, CLEAN_TAG, review_pool, VERSION as AUTO_QUALITY_VERSION
+from .folder_recovery import recovery_directory, read_record, write_record
 
 LOCK = threading.RLock()
 ACTIVE = {}
@@ -27,6 +30,12 @@ REVIEW_LEASES = {}
 # are checked afresh whenever a clip is used, including before approval.
 ENTRY_NAMES = {}
 SCRIPT_READINESS = {}
+# Keep only small derived results, never another copy of the pose project.
+REVIEW_ANALYSIS = OrderedDict()
+
+
+class UnregisteredFolder(ValueError):
+    pass
 
 
 def script_readiness(video, existing):
@@ -79,14 +88,17 @@ class FolderStore:
         return self.root / 'folders' / f'{folder}.json'
 
     def read(self, folder):
-        path = self.path(folder)
-        if not path.is_file():
-            raise ValueError('Run the Folder Timeline node once to register this folder.')
-        return json.loads(path.read_text())
+        with LOCK:
+            state = read_record(self.path(folder), recovery_directory(self.root))
+            if state is None:
+                if (self.root/'folder_versions'/folder).exists() or (self.root/'civitai'/(folder+'.json')).exists():
+                    raise ValueError('The saved folder record is missing and has no local recovery copy. Existing drafts are kept; Prepare cannot reset this library.')
+                raise UnregisteredFolder('Run the Folder Timeline node once to register this folder.')
+            return state
 
     def write(self, state):
-        path = self.path(state['folder']); path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json(path, state)
+        with LOCK:
+            write_record(self.path(state['folder']), recovery_directory(self.root), state)
 
     def prepare(self, directory, recursive=True, *, kind=None):
         if not isinstance(directory, str) or not directory.strip():
@@ -99,7 +111,8 @@ class FolderStore:
             catalogue(root)
         folder = identity(['h3', str(root)]) if kind == 'h3' else identity(str(root))
         with LOCK:
-            state = self.read(folder) if self.path(folder).exists() else {'folder': folder, 'root': str(root), 'decisions': {}}
+            try: state = self.read(folder)
+            except UnregisteredFolder: state = {'folder': folder, 'root': str(root), 'decisions': {}}
             state['recursive'] = bool(recursive)
             if kind == 'h3': state['kind'] = kind
             self.write(state)
@@ -122,6 +135,11 @@ class FolderStore:
             stable, known = managed[name]
             if known.get('source') == source: clip, record = stable, known
         timeline = identity([folder, clip]); decision = state['decisions'].get(clip, {})
+        sound = state.get('foley', {}).get('clips', {}).get(clip, {})
+        foley = next((take['id'] for take in sound.get('takes', []) if take['id']==sound.get('selected') and take['source']=={k:source[k] for k in ('size','mtime_ns')}), None)
+        foley_categories = [dict(take=take['id'], category_paths=take['category_paths']) for take in sound.get('takes', [])
+            if take.get('category_paths') and take.get('source') == {k:source[k] for k in ('size','mtime_ns')}
+            and (self.root/'foley'/folder/clip/take['id']/'audio.flac').is_file()]
         existing = [path.with_name(path.stem + suffix + '.funscript').name for suffix in SUFFIXES.values()
                     if path.with_name(path.stem + suffix + '.funscript').exists()]
         script_warning = script_readiness(path, existing)
@@ -144,6 +162,9 @@ class FolderStore:
             if page_excluded or panel_excluded or video_excluded: status = 'ignored'
             extra['h3'] = {**metadata, 'page_excluded': page_excluded, 'panel_excluded': panel_excluded, 'video_excluded': video_excluded}
         return dict(**extra, **tag_fields(decision), id=clip, name=name, status=status, note=decision.get('note', ''), quality=decision.get('quality', 0),
+            auto_quality=decision.get('auto_quality'), foley=foley, foley_categories=foley_categories,
+            review_pool=review_pool(decision,status,timeline in ACTIVE,set_aside),
+            auto_tags=decision.get('auto_tags'),auto_tags_error=decision.get('auto_tags_error'),
             audio_sync=decision.get('audio_sync') is True, intensity=decision.get('intensity', 0),
             intensity_mode=decision.get('intensity_mode', 'manual' if decision.get('intensity', 0) else 'auto'),
             queue_state=next((item['state'] for item in state.get('processing_queue',{}).get('items',[]) if item.get('clip')==clip),None),
@@ -181,7 +202,7 @@ class FolderStore:
                     batch=FolderQueue.report(queued)
             if batch and batch['stage'] == 'running' and folder not in BATCH_RUNNING: batch['stage'] = 'interrupted'
             return dict(**({'h3': {'workspace_version': 2, 'title': h3[0]['title'], 'pages': h3[0]['pages'], 'panels': h3[0]['panels'], 'warnings': h3[0]['warnings'], **h3[1]}} if h3 else {}),
-                folder=folder, root=state['root'], recursive=state['recursive'], entries=entries, batch=batch, presets=state.get('presets', {}), bulk_audio_sync=True, tagging=True, bulk_reprocess=True, dataset_upload=not bool(h3),
+                folder=folder, root=state['root'], recursive=state['recursive'], entries=entries, batch=batch, presets=state.get('presets', {}), bulk_audio_sync=True, tagging=True, auto_quality=True, auto_quality_version=AUTO_QUALITY_VERSION, curated_review=True, bulk_reprocess=True, dataset_upload=not bool(h3), foley=not bool(h3),
                 counts={status: sum(e['status'] == status for e in entries) for status in ('pending', 'approved', 'existing', 'ignored')})
 
     def entry(self, folder, clip):
@@ -303,8 +324,8 @@ class FolderStore:
         with LOCK, EDITOR_LOCK:
             entry,_=self.entry(folder,clip)
             with editing_session(entry['editor_session']):
-                editor=self.editors.read(entry['editor_session'])
                 if project is None:
+                    editor=self.editors.read(entry['editor_session'])
                     if not editor or editor['revision']!=revision:raise PlanConflict('Save and review the current curves before saving a version.')
                     project=editor['project']
                 version=dict(id=uuid.uuid4().hex,name=name.strip(),quality=quality,note=note,created=datetime.now(timezone.utc).isoformat(),
@@ -340,13 +361,37 @@ class FolderStore:
             return self.versions(folder,clip)
 
     def issues(self, folder, clip):
-        entry,_=self.entry(folder,clip);editor=self.editors.read(entry['editor_session'])
-        plan = self.plans.read(entry['timeline'])
-        issues = review_issues(editor['project'] if editor else None, plan)
-        if entry.get('h3', {}).get('loop') and editor and plan:
-            from .h3_project import loop_issues
-            issues += loop_issues(editor['project'], plan['info']['end_ms'])
-        return issues
+        entry, _ = self.entry(folder, clip)
+        return self._review_analysis(entry)['issues']
+
+    def _review_analysis(self, entry):
+        from .intensity import estimate_intensity
+        def stamp(path):
+            try:
+                stat = path.stat()
+                return (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            except FileNotFoundError:
+                return None
+        # Use the stores' normal lock order, including when approval calls us.
+        # Both endpoints share one parse; atomic replacements invalidate the key.
+        with LOCK, PLAN_LOCK, EDITOR_LOCK:
+            path = self.editors.path(entry['editor_session'])
+            key = (str(path.absolute()), stamp(path),
+                   stamp(self.plans.directory(entry['timeline']) / 'timeline.json'), bool(entry.get('h3', {}).get('loop')))
+            if key not in REVIEW_ANALYSIS:
+                editor = self.editors.read(entry['editor_session'])
+                plan = self.plans.read(entry['timeline']) or {}
+                project = editor['project'] if editor else None
+                issues = review_issues(project, plan)
+                if entry.get('h3', {}).get('loop') and editor and plan:
+                    from .h3_project import loop_issues
+                    issues += loop_issues(project, plan['info']['end_ms'])
+                REVIEW_ANALYSIS[key] = dict(issues=issues, intensity=dict(revision=editor['revision'] if editor else 0,
+                    **estimate_intensity(project, (plan.get('scene_cuts') or {}).get('times_ms'))))
+                while len(REVIEW_ANALYSIS) > 128:
+                    REVIEW_ANALYSIS.popitem(last=False)
+            REVIEW_ANALYSIS.move_to_end(key)
+            return copy.deepcopy(REVIEW_ANALYSIS[key])
 
     def pause_batch(self, folder):
         with LOCK:
@@ -366,13 +411,66 @@ class FolderStore:
         return versions
 
     def intensity_estimate(self, folder, clip):
-        from .intensity import estimate_intensity
         entry, _ = self.entry(folder, clip)
-        editor = self.editors.read(entry['editor_session'])
-        plan = self.plans.read(entry['timeline']) or {}
-        cuts = (plan.get('scene_cuts') or {}).get('times_ms')
-        return dict(clip=clip, revision=editor['revision'] if editor else 0,
-                    **estimate_intensity(editor['project'] if editor else None, cuts))
+        return dict(clip=clip, **self._review_analysis(entry)['intensity'])
+
+    def record_auto_quality(self, folder, clip, project):
+        suggestion=suggest_quality(project)
+        return self._save_auto_quality(folder,clip,suggestion)
+
+    def _save_auto_quality(self, folder, clip, suggestion):
+        with LOCK:
+            state=self.read(folder);decision=state['decisions'].setdefault(clip,{})
+            prior=decision.get('auto_quality') or {}
+            if prior.get('signature') and suggestion.get('signature') and prior['signature']!=suggestion['signature']:
+                decision.pop('curation',None)
+            if decision.get('audio_sync'):
+                suggestion=dict(suggestion,level=0,clean=False,reasons=['Audio-sync clips need an audio review.'])
+            decision['auto_quality']={**suggestion,'updated':datetime.now(timezone.utc).isoformat()}
+            decision.setdefault('tag_sources',{})['curve']=[CLEAN_TAG] if suggestion['clean'] else []
+            self.write(state)
+            return dict(clip=clip,auto_quality=decision['auto_quality'],**tag_fields(decision))
+
+    def defer_candidate(self, folder, clip, signature):
+        with LOCK:
+            entry,_=self.entry(folder,clip)
+            with editing_session(entry['timeline']):pass
+            state=self.read(folder);decision=state['decisions'].setdefault(clip,{})
+            if entry['status']!='pending' or not entry['review_pool']:
+                raise PlanConflict('This clip is no longer an unapproved draft. Refresh its status.')
+            if signature!=(decision.get('auto_quality') or {}).get('signature'):
+                raise PlanConflict('A new draft replaced this candidate. Review it before deciding.')
+            decision['curation']=dict(state='manual',updated=datetime.now(timezone.utc).isoformat())
+            self.write(state)
+            return self.clip_listing(folder,clip)
+
+    def assess_saved_draft(self, folder, clip, *, select_sources=True):
+        entry,_=self.entry(folder,clip)
+        def can_reselect(entry):
+            decision=self.read(folder)['decisions'].get(clip,{})
+            return (entry['status']=='pending' and decision.get('status') not in ('approved','ignored')
+                and not entry.get('audio_sync') and not entry.get('civitai_set_aside')
+                and not entry.get('h3') and decision.get('curation',{}).get('state')!='manual')
+        with LOCK:
+            if entry['timeline'] in ACTIVE:raise PlanConflict('This clip is processing. Check it after processing finishes.')
+            eligible=select_sources and can_reselect(entry)
+        path=self.editors.path(entry['editor_session'])
+        if not path.is_file():return self._save_auto_quality(folder,clip,suggest_quality(None))
+        # Editor writes replace files atomically. Do not hold global editor or
+        # folder locks while parsing/assessing a potentially large old draft.
+        stamp=path.stat();editor=json.loads(path.read_text());project=editor['project']
+        revised=reselect_main(project) if eligible else None
+        suggestion=suggest_quality(revised if revised is not None else project)
+        with LOCK, EDITOR_LOCK:
+            current=path.stat()
+            if entry['timeline'] in ACTIVE or (current.st_ino,current.st_mtime_ns,current.st_size)!=(stamp.st_ino,stamp.st_mtime_ns,stamp.st_size):
+                raise PlanConflict('The saved draft changed during assessment. Check it again.')
+            if revised is not None:
+                fresh,_=self.entry(folder,clip)
+                if not can_reselect(fresh):raise PlanConflict('The clip review changed during assessment. Check it again.')
+                self.save_version(folder,clip,'Before automatic source selection',project=project)
+                editor=self.editors.save(entry['editor_session'],revised,editor['revision'])
+            return {**self._save_auto_quality(folder,clip,suggestion),'main_updated':revised is not None,'revision':editor['revision']}
 
     def review(self, folder, clip, quality=0, note='', audio_sync=None, intensity=None, *, compact=False, intensity_mode=None, tags=None):
         if type(quality) is not int or not 0 <= quality <= 5 or not isinstance(note, str) or len(note) > 2000:
@@ -393,6 +491,9 @@ class FolderStore:
                 state['decisions'][clip]['audio_sync'] = audio_sync
             decision = state['decisions'][clip]
             if tags is not None: edit_tags(decision, tags)
+            if decision.get('audio_sync') and decision.get('auto_quality'):
+                decision['auto_quality'].update(level=0,clean=False,reasons=['Audio-sync clips need an audio review.'])
+                decision.setdefault('tag_sources',{})['curve']=[]
             mode = intensity_mode or ('manual' if intensity is not None else decision.get('intensity_mode'))
             if mode == 'auto':
                 decision['intensity'] = self.intensity_estimate(folder, clip)['level']
@@ -427,7 +528,12 @@ class FolderStore:
             updated = 0
             for clip in chosen:
                 if entries[clip]['audio_sync'] == audio_sync: continue
-                state['decisions'].setdefault(clip, {}).update(audio_sync=audio_sync, updated=datetime.now(timezone.utc).isoformat())
+                decision=state['decisions'].setdefault(clip, {})
+                decision.update(audio_sync=audio_sync, updated=datetime.now(timezone.utc).isoformat())
+                if audio_sync and decision.get('auto_quality'):
+                    decision['auto_quality'].update(level=0,clean=False,reasons=['Audio-sync clips need an audio review.'])
+                    decision.setdefault('tag_sources',{})['curve']=[]
+                    entries[clip].update(auto_quality=decision['auto_quality'],**tag_fields(decision))
                 entries[clip]['audio_sync'] = audio_sync
                 updated += 1
             if updated: self.write(state)
@@ -641,7 +747,8 @@ class FolderStore:
                    and (clip_ids is not None or e.get('h3', {}).get('main', True))
                    and e.get('h3', {}).get('render_mode') != 'still'
                    and not e.get('h3', {}).get('selection_error')
-                   and (not prefix or e['name'].startswith(prefix + '/')) and (reprocess or e.get('batch_result') != 'ready')
+                   and (not prefix or e['name'].startswith(prefix + '/') or any(p == prefix or p.startswith(prefix + '/')
+                       for take in e.get('foley_categories', []) for p in take['category_paths'])) and (reprocess or e.get('batch_result') != 'ready')
                    and (not retry_failed or e.get('batch_result')=='error')]
 
     def needs_tracker(self, folder, subfolder='', retry_failed=False, clip_ids=None, *, reprocess=False):

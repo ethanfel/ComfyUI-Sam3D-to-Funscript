@@ -1,4 +1,4 @@
-import {AXES, evaluate, roundEven, validateReference, autoFitAxis, rebuildAxis, reduceActions} from "./curve.mjs";
+import {AXES, evaluate, roundEven, validateReference, autoFitAxis, rebuildAxis, reduceActions, clampActions} from "./curve.mjs";
 
 const geometryFields = ["points", "pixels", "times_ms", "segments"];
 const sourceFields = ["metadata", "config", "scripts", "metrics", "warnings", "valid", "raw", "processed", "orientation_hints", "anchor_indices", "references"];
@@ -27,6 +27,17 @@ export function initializeTimeline(project) {
         if (!AXES.includes(track.axis) || !sourceProject(project, track.source).scripts[track.axis]) throw new Error("Unknown track axis");
         if (track.window) windowProject(project, track.source, track.window);
         validateReference(track.script);
+        if(track.curve_actions)validateReference({actions:track.curve_actions},{unbounded:true});
+        else if(!track.edited&&!track.locked&&!track.window) {
+            const data=sourceProject(project,track.source);
+            // Fresh image detections still have their unclipped measurements.
+            // Upgrade untouched lanes only; authored/locked curves need the
+            // explicit Regenerate action so opening a draft never erases edits.
+            if(data.metadata.image_motion&&JSON.stringify(track.settings)===JSON.stringify(data.config.axis_settings[track.axis])
+                    &&JSON.stringify(track.script.actions)===JSON.stringify(data.scripts[track.axis].actions)) {
+                initializeSourceCurve(track,data);
+            }
+        }
     }
     if (timeline.active !== "main" && !timeline.tracks.some(t => t.id === timeline.active)) timeline.active = "main";
     timeline.selection_track ??= timeline.active === "main" ? null : timeline.active;
@@ -163,7 +174,12 @@ export function sourceProject(project, id) {
         if (!source) throw new Error(`Missing source project: ${id}`);
         const geometry = source.geometry === "base" ? Object.fromEntries(geometryFields.map(key => [key, project[key]])) : project.timeline.geometries[source.geometry];
         if (!geometry) throw new Error(`Missing geometry for ${id}`);
-        return {schema: project.schema, ...source.data, ...geometry};
+        const data={schema: project.schema, ...source.data, ...geometry};
+        const end=data.metadata.processing_coverage?.at(-1)?.[1];
+        // Older image-motion results kept the whole video duration. Bound their
+        // editing context too, so regeneration cannot append an out-of-region hold.
+        if(Number.isFinite(end))data.metadata={...data.metadata,duration_ms:Math.min(data.metadata.duration_ms,end)};
+        return data;
     });
 }
 
@@ -173,11 +189,18 @@ function nextTrackId(project) {
     return `track_${n}`;
 }
 
+function initializeSourceCurve(track,data) {
+    if(!data.metadata.image_motion||data.metrics?.[track.axis]?.split_retained)return;
+    track.curve_actions=rebuildAxis(data,track.axis,{unbounded:true}).actions;
+    track.script={...track.script,actions:clampActions(track.curve_actions)};
+}
+
 export function newTrack(project, source, axis) {
     const timeline = project.timeline, data = sourceProject(project, source);
     if (!data.scripts[axis]) axis = Object.keys(data.scripts)[0];
     const track = {id: nextTrackId(project), name: timeline.sources.find(s => s.id === source).label, source, axis,
         settings: copy(data.config.axis_settings[axis]), script: copy(data.scripts[axis])};
+    initializeSourceCurve(track,data);
     timeline.tracks.push(track);
     return track;
 }
@@ -192,6 +215,8 @@ export function assignTrack(project, track, source, axis) {
     }
     track.source = source; track.axis = axis;
     track.settings = copy(data.config.axis_settings[axis]); track.script = copy(data.scripts[axis]);
+    delete track.curve_actions;
+    initializeSourceCurve(track,data);
     delete track.metrics;
     delete track.window;
     delete track.patterns;
@@ -203,7 +228,7 @@ export function trackProject(project, track) {
     const source = windowProject(project, track.source, track.window);
     const data = cached(project, track, () => ({...source, config: {...source.config, axis_settings: {...source.config.axis_settings}}, scripts: {...source.scripts}, metrics: {}}));
     data.config.axis_settings[track.axis] = track.settings;
-    data.scripts[track.axis] = track.script;
+    data.scripts[track.axis] = track.curve_actions?{...track.script,actions:track.curve_actions}:track.script;
     return data;
 }
 
@@ -263,7 +288,7 @@ export function trackCoverage(project, track) {
     // A pose timestamp marks the start of its frame. The final value is held
     // through duration_ms, including that frame's display duration. Fitted
     // tracks retain their chosen window even when its edges fall between frames.
-    const start = track.window?.[0] ?? source.times_ms[0];
+    const start = track.window?.[0] ?? Math.max(source.times_ms[0],source.metadata.processing_coverage?.[0]?.[0]??source.times_ms[0]);
     const end = track.window?.[1] ?? source.metadata.duration_ms ?? source.times_ms.at(-1);
     return [roundEven(start), Math.min(roundEven(end), roundEven(project.metadata.duration_ms))];
 }
@@ -312,6 +337,7 @@ function windowProject(project, sourceId, window) {
         // Subtract a local neutral from cached motion, never from the displayed
         // pose coordinates. Each valid span has its own origin across cuts/gaps.
         data.raw = data.raw.map(row => [...row]); data.processed = data.processed.map(row => [...row]);
+        if(data.metadata.image_motion)data.metadata.image_motion={...data.metadata.image_motion,signal_origin:0};
         let first = null;
         for (let i = 0; i <= data.times_ms.length; ++i) {
             const good = i < data.times_ms.length && data.valid[i];
@@ -338,8 +364,9 @@ export function fitSelectionTrack(project, track, window) {
     // A local section has already excluded the unrelated large movements.
     // Retain its complete filtered shape with 5–95 headroom, including peaks.
     data.config.axis_settings[axis] = autoFitAxis(data, axis, true);
+    const curve=rebuildAxis(data,axis,{unbounded:true});
     return {id: nextTrackId(project), name: `${trackLabel(project, track)} · selection`, source: track.source, axis, window: [...window],
-        settings: data.config.axis_settings[axis], script: rebuildAxis(data, axis)};
+        settings: data.config.axis_settings[axis], curve_actions:curve.actions, script:{...curve,actions:clampActions(curve.actions)}};
 }
 
 // Blend inside the selection. Outside it, preserve the authored main exactly
@@ -402,7 +429,7 @@ export function applyTrack(project, track, outputAxis, {start, end, method = "bl
         name: trackLabel(project, track), join: whole ? "whole" : method, blend_ms: whole || method === "cut" ? 0 : Math.min(blendMs, (end - start) / 2)});
     project.scripts[outputAxis] = script;
     if(whole){
-        if(track.patterns?.length)main.patterns=copy(track.patterns);else delete main.patterns;
+        if(track.patterns?.length)main.patterns=copy(track.patterns).map(p=>({...p,before:p.before.length?clampActions(p.before):[]}));else delete main.patterns;
     }else if(main.patterns){
         // A replacement source section supersedes any pattern it intersects.
         main.patterns=main.patterns.filter(p=>p.end+1<start||p.start-1>end);
@@ -423,11 +450,11 @@ export function copyTrackToMain(project, track, options = {}) {
     const preview = {...project, scripts: {...project.scripts}, metrics: {...project.metrics},
         timeline: {...project.timeline, main: copy(project.timeline.main)}};
     for (const axis of axes.updated) {
-        const lane = axis === track.axis ? track : {...track, axis,
+        const lane = axis === track.axis ? (track.curve_actions?{...track,script:{...track.script,actions:clampActions(track.curve_actions)}}:track) : {...track, axis,
             settings: data.config.axis_settings[axis], script: data.scripts[axis]};
         // Local fitting changed only the displayed axis; other axes retain their
         // original calibration and pose context, over the same selected interval.
-        if (lane !== track) {delete lane.window;delete lane.patterns;}
+        if (axis !== track.axis) {delete lane.window;delete lane.patterns;delete lane.curve_actions;}
         validateReference(lane.script);
         applyTrack(preview, lane, axis, options);
         preview.timeline.main[axis].edited = true;

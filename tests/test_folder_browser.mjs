@@ -2,20 +2,25 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import http from 'node:http';import {spawn,spawnSync} from 'node:child_process';
 const root=path.resolve('.'),temp=fs.mkdtempSync(path.join(os.tmpdir(),'s3f-folder-browser-')),folder='f'.repeat(32);
-const entries=['a.mp4','sub/b.mp4','existing.mp4'].map((name,i)=>({id:String(i+1).repeat(32),name,status:i===2?'existing':'pending',timeline:String(i+4).repeat(32),editor_session:String(i+7).repeat(32),draft:true,quality:0,audio_sync:false,intensity:0,existing:i===2?['existing.funscript']:[],note:''}));
+const entries=['a.mp4','sub/b.mp4','existing.mp4'].map((name,i)=>({id:String(i+1).repeat(32),name,status:i===2?'existing':'pending',timeline:String(i+4).repeat(32),editor_session:String(i+7).repeat(32),draft:true,review_pool:i<2?'manual':null,quality:0,audio_sync:false,intensity:0,existing:i===2?['existing.funscript']:[],note:''}));
 const states=Object.fromEntries(entries.map(e=>[e.editor_session,{revision:1,project:{metadata:{source:{path:e.name}},scripts:{L0:{actions:[{at:0,pos:20}]}},timeline:{sources:[],tracks:[],main:{},selection:[0,0]}}}]));
+const sidecarGenerations=new Map();
+const scriptVersions=e=>Object.fromEntries(e.existing.map(name=>[name,`${e.id}:${sidecarGenerations.get(e.id)||0}`]));
 let queued=false,failSave=false,batchPrompt=null,batchRunning=false,batchComplete=false,batch=null;const versions=Object.fromEntries(entries.map(e=>[e.id,[]]));let preset=null;const writes=[],requests=[];
 let holdReview=false;const heldReviews=[];
+let holdAnalysis=false;const heldAnalyses=[];
+let analysisSuggestion=null;
 let failBulkLabels=false;
-let datasetState={repo:'tester/Example',use_folder_approval:false,video_metadata:true,available:true,authenticated:true,busy:false,job:{stage:'idle'},last_upload:null};
+let datasetState={repo:'tester/Example',use_folder_approval:false,video_metadata:true,encryption_supported:true,encryption_available:true,categories:['Example month','Other month'],available:true,authenticated:true,busy:false,job:{stage:'idle'},last_upload:null};
 const datasetSnapshots=[];
 let tagState={incremental:true,stage:'complete',completed:170,total:170,errors:[],source:'both',frames:3,threshold:.35,site:'civitai.red'};
 let holdEditorSession=null,holdVideoSession=null;const heldEditorReads=[],heldVideoReads=[];
+const editorReads=[];
 const clip=path.join(temp,'neutral.mp4');
 const encode=spawnSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=0x35675c:size=480x270:rate=10','-t','2','-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',clip]);
 assert.equal(encode.status,0,encode.stderr.toString());
 let h3Book=null, h3Trial=null;
-const listing=()=>({...(h3Book?{h3:h3Book}:{}),folder,root:'/neutral/videos',recursive:true,entries,batch,bulk_audio_sync:true,tagging:true,bulk_reprocess:true,dataset_upload:true,counts:Object.fromEntries(['pending','approved','existing','ignored'].map(s=>[s,entries.filter(e=>e.status===s).length]))});
+const listing=()=>({...(h3Book?{h3:h3Book}:{}),folder,root:'/neutral/videos',recursive:true,entries,batch,bulk_audio_sync:true,tagging:true,auto_quality:true,auto_quality_version:5,curated_review:true,bulk_reprocess:true,dataset_upload:true,counts:Object.fromEntries(['pending','approved','existing','ignored'].map(s=>[s,entries.filter(e=>e.status===s).length]))});
 let remotePages=0,tokenConfigured=false,remoteAccessDenied=false;const downloads=[],categories=['Dance'],ignored=[],thumbnailRequests=[],videoRequests=[];
 let clipQueue={stage:'idle',items:[]};
 let holdGallery=false;const heldGalleries=[];
@@ -25,6 +30,7 @@ function stageClip(body){
  states[e.editor_session]={revision:1,project:{metadata:{source:{path:e.name}},scripts:{L0:{actions:[{at:0,pos:20}]}},timeline:{sources:[],tracks:[],main:{},selection:[0,0]}}};return {...e,category:body.category,processed:false};
 }
 let holdOpenClip=null,releaseOpen=null,failOpenClip=null;
+let categoryConflict=false;
 const cvLibrary=()=>({folder,root:'/neutral/videos',recursive:true,categories,ignored,downloads:{},token_configured:tokenConfigured,queue:clipQueue,video_galleries:true,metadata:cvMetadata,
  items:Object.fromEntries(entries.map((e,i)=>[e.civitai_id||String(101+i),[{...e,category:e.category_hint||'Dance',processed:!!e.existing.length||e.batch_result==='ready'}]]))});
 const legacyFolderAPI=process.env.S3F_TEST_LEGACY_FOLDER==='1';
@@ -38,7 +44,15 @@ const server=http.createServer(async(req,res)=>{
  if(url.pathname==='/scripts/api.js')return send(`export const api=new EventTarget();api.apiURL=p=>p;api.fetchApi=(p,o)=>fetch(p,o);api.queuePrompt=async(n,p)=>{const r=await fetch('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});return r.json()};`);
  if(url.pathname==='/neutral.mp4'){
   if(url.searchParams.get('session')===holdVideoSession)await new Promise(resolve=>heldVideoReads.push(resolve));
-  return send(fs.readFileSync(clip),'video/mp4');
+  const bytes=fs.readFileSync(clip),range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range||'');
+  res.setHeader('Accept-Ranges','bytes');
+  if(range){
+   const start=Number(range[1]),end=range[2]?Math.min(Number(range[2]),bytes.length-1):bytes.length-1;
+   if(start>=bytes.length){res.statusCode=416;return res.end();}
+   res.statusCode=206;res.setHeader('Content-Range',`bytes ${start}-${end}/${bytes.length}`);res.setHeader('Content-Length',end-start+1);
+   return send(bytes.subarray(start,end+1),'video/mp4');
+  }
+  return send(bytes,'video/mp4');
  }
  if(url.pathname==='/sam3d_funscript/reference-capabilities')return json({});
  if(url.pathname==='/prompt'){
@@ -96,7 +110,7 @@ const server=http.createServer(async(req,res)=>{
   if(action==='open'){
    if(body.clip===holdOpenClip)await new Promise(resolve=>{releaseOpen=resolve;});
    if(body.clip===failOpenClip){res.statusCode=503;return send('Temporary clip open failure','text/plain');}
-   return json(e);
+   return json({...e,script_versions:scriptVersions(e)});
   }
   if(action==='h3_preset')return json({scope:body.panel?'panel:'+body.panel:body.page?'page:'+body.page:'project',overridden:!!body.settings,settings:body.settings||{confidence:.25,preferred_anchor:'pelvis',smoothing_ms:40,sample_fps:6,range_mode:'adaptive',movement_range:.2,batch_size:8,cut_sensitivity:'normal'}});
   if(action==='h3_save_draft'||action==='h3_restore_draft'){assert.equal(body.revision,states[e.editor_session].revision);return json({listing:listing()});}
@@ -110,6 +124,16 @@ const server=http.createServer(async(req,res)=>{
   if(action==='queue_failed'){clipQueue.stage='interrupted';return json(clipQueue);}
   if(action==='lease')return json({});
   if(action==='intensity')return json(intensityResult(e));
+  if(action==='auto_quality'){
+   assert.equal(body.select_sources,true,'The updated workspace explicitly requests automatic Main reselection');
+   if(holdAnalysis)await new Promise(resolve=>heldAnalyses.push(resolve));
+   const main_updated=e===entries[0]&&!e.auto_quality;
+   if(main_updated){states[e.editor_session].revision++;states[e.editor_session].project.scripts.L0.actions=[{at:0,pos:75},{at:100,pos:25}];}
+   e.auto_quality={version:5,signature:'draft-'+e.id,main_ready:true,selection_best:true,selection_clear:true,anchors:['chest'],level:e===entries[0]?5:3,clean:e===entries[0],scenes:1,reasons:['Saved automatic curve assessed.'],...analysisSuggestion};
+   e.tags=e.auto_quality.clean?['clean auto draft']:[];e.tag_sources={curve:e.tags};
+   e.review_pool=e.manual_review?'manual':e.auto_quality.level>=4&&e.auto_quality.main_ready&&e.auto_quality.selection_best?'candidate':'manual';
+   return json({clip:e.id,auto_quality:e.auto_quality,tags:e.tags,tag_sources:e.tag_sources,entry:e,main_updated,revision:states[e.editor_session].revision});
+  }
   if(holdReview&&['issues','versions'].includes(action))await new Promise(resolve=>heldReviews.push(resolve));
   if(action==='issues')return json([{start_ms:100,end_ms:500,reason:'Person overlap',track:null}]);
   if(action==='versions')return json(versions[e.id]);
@@ -124,12 +148,14 @@ const server=http.createServer(async(req,res)=>{
   if(action==='dataset_status')return json(datasetState);
   if(action==='dataset_upload'){
    datasetSnapshots.push(structuredClone({states,entries}));
-   datasetState={...datasetState,...body,busy:true,job:{stage:'building',repo:body.repo}};return json(datasetState);
+   const {encryption_key,...settings}=body;
+   datasetState={...datasetState,...settings,busy:true,job:{stage:'building',repo:body.repo}};return json(datasetState);
   }
   if(action==='tags_start'){
    const total=body.force?body.clip_ids.length:0;
    tagState={...tagState,...body,started_at:new Date().toISOString(),stage:'complete',completed:total,total,skipped:body.clip_ids.length-total,errors:[]};return json(tagState);
   }
+  if(action==='manual_review'){assert.equal(body.signature,e.auto_quality.signature);e.manual_review=true;e.review_pool='manual';return json(clipListing(e));}
   if(action==='review'){if(body.tags)e.tags=body.tags.map(t=>t.trim()).filter(Boolean).sort();e.quality=body.quality;e.note=body.note;if(body.audio_sync!==undefined)e.audio_sync=body.audio_sync;if(body.intensity!==undefined)e.intensity=body.intensity;if(body.intensity_mode){e.intensity_mode=body.intensity_mode;if(body.intensity_mode==='auto')e.intensity=intensityResult(e).level;}return json(mutationListing(body,e));}
   if(action==='review_audio_sync'){
    if(failBulkLabels){res.statusCode=503;return send('Label save unavailable','text/plain');}
@@ -138,24 +164,40 @@ const server=http.createServer(async(req,res)=>{
    return json({listing:listing(),matched:chosen.length,updated});
   }
   if(action==='ignore'){e.status=body.ignored?'ignored':'pending';e.note=body.note;return json(mutationListing(body,e));}
+  if(['approve','civitai_approve'].includes(action)){
+   const expected=JSON.stringify(scriptVersions(e)),matches=JSON.stringify(body.expected)===expected;
+   if((e.existing.length&&(!body.replace||!matches))||(body.expected!==undefined&&!matches)){
+    res.statusCode=409;return send('Matching scripts exist or changed. Reopen this clip, review it, then choose Approve & replace scripts.','text/plain');
+   }
+  }
   if(action==='civitai_approve'){
    assert.ok(body.category?.trim(),'Temporary approval requires a destination');
-   assert.equal(body.revision,states[e.editor_session].revision);writes.push(structuredClone(states[e.editor_session].project));e.name=body.category+'/'+e.name.split('/').at(-1);e.status='approved';e.existing=['approved.funscript'];e.civitai_temporary=false;states[e.editor_session].project.metadata.source.path=e.name;states[e.editor_session].revision++;
+   assert.equal(body.revision,states[e.editor_session].revision);sidecarGenerations.set(e.id,(sidecarGenerations.get(e.id)||0)+1);writes.push(structuredClone(states[e.editor_session].project));e.name=body.category+'/'+e.name.split('/').at(-1);e.status='approved';e.review_pool=null;e.existing=['approved.funscript'];e.civitai_temporary=false;states[e.editor_session].project.metadata.source.path=e.name;states[e.editor_session].revision++;
    const item=clipQueue.items.find(i=>i.clip===e.id);if(item)Object.assign(item,{state:'approved',name:e.name,note:'Approved video and funscripts saved.'});
-   return json({files:['approved.funscript'],listing:listing(),relocated:true,script_versions:{'approved.funscript':'hash'}});
+   return json({files:['approved.funscript'],listing:listing(),relocated:true,script_versions:scriptVersions(e)});
+  }
+  if(action==='civitai_category'){
+   if(categoryConflict){res.statusCode=409;return send('This category already has a matching video or script. Choose another category.','text/plain');}
+   assert.equal(body.id,e.name.match(/civitai_(\d+)/)[1]);
+   e.name=body.category+'/'+e.name.split('/').at(-1);e.category_hint=body.category;
+   states[e.editor_session].project.metadata.source.path=e.name;states[e.editor_session].revision++;
+   return json({category:body.category,relocated:true,listing:listing(),script_versions:scriptVersions(e)});
   }
   if(action==='civitai_reject'){entries.splice(entries.indexOf(e),1);ignored.push(e.civitai_id);const item=clipQueue.items.find(i=>i.clip===e.id);if(item)Object.assign(item,{state:'skipped',note:'Rejected or ignored during review.'});return json({deleted:true,listing:listing()});}
-  if(action==='approve'){if(body.revision!==states[e.editor_session].revision){res.statusCode=409;return send('Review latest curves','text/plain');}writes.push(structuredClone(states[e.editor_session].project));e.status='approved';e.existing=['a.funscript'];return json({files:['a.funscript'],listing:mutationListing(body,e)});}
+  if(action==='approve'){if(body.revision!==states[e.editor_session].revision){res.statusCode=409;return send('Review latest curves','text/plain');}sidecarGenerations.set(e.id,(sidecarGenerations.get(e.id)||0)+1);writes.push(structuredClone(states[e.editor_session].project));e.status='approved';e.review_pool=null;e.existing=['a.funscript'];return json({files:['a.funscript'],listing:mutationListing(body,e),script_versions:scriptVersions(e)});}
  }
  if(url.pathname.startsWith('/sam3d_funscript/editors/')){
   const state=states[url.pathname.split('/').at(-1)];if(req.method==='POST'){
    let data='';for await(const chunk of req)data+=chunk;const body=JSON.parse(data);
    if(failSave){res.statusCode=503;return send('Temporary save failure','text/plain');}
    if(body.revision!==state.revision){res.statusCode=409;return send('Conflict','text/plain');}state.project=body.project;state.revision++;return json({revision:state.revision});
-  }if(url.pathname.endsWith('/'+holdEditorSession))await new Promise(resolve=>heldEditorReads.push(resolve));return json(state);
+  }if(url.pathname.endsWith('/'+holdEditorSession))await new Promise(resolve=>heldEditorReads.push(resolve));
+  const etag='"revision-'+state.revision+'"',unchanged=req.headers['if-none-match']===etag;
+  editorReads.push({session:url.pathname.split('/').at(-1),status:unchanged?304:200});res.setHeader('ETag',etag);
+  if(unchanged){res.statusCode=304;return res.end();}return json(state);
  }
  if(url.pathname==='/sam3d_funscript/assets/processing-timeline.html')return send(`<p>Timeline preview</p><video muted controls width="480" height="270"></video><script type="module">import {workflowHost} from './workflow-host.mjs';const p=new URLSearchParams(location.search);let waiting;window.s3fTimelineApply=()=>new Promise((resolve,reject)=>{const request=[...crypto.getRandomValues(new Uint8Array(16))].map(v=>v.toString(16).padStart(2,'0')).join('');waiting={request,resolve,reject};workflowHost().postMessage({type:'s3f-timeline-apply',session:p.get('session'),node:p.get('node'),request,plan:{tracking:[],stabilization:[],selection:[0,0]},revision:1},location.origin)});window.addEventListener('message',e=>{if(e.data.request===waiting?.request&&e.data.type==='s3f-timeline-applied'){e.data.error?waiting.reject(Error(e.data.error)):waiting.resolve();waiting=null;}});window.s3fTimelineLoad=async()=>{window.loaded=(window.loaded||0)+1};window.ready=true;window.s3fEditorReady=true;window.parent.s3fFolderEditorReady?.(window);</script>`,'text/html');
- if(url.pathname==='/sam3d_funscript/assets/viewer.html')return send(`<style>body{min-height:2500px}</style><p id="value"></p><video muted controls width="480" height="270"></video><script type="module">import {editorSession} from './editor-session.mjs';let project;const session=editorSession({install:p=>{project=p;document.querySelector('#value').textContent=p.metadata.source.path},snapshot:()=>project,status:()=>{}});window.edit=v=>{project.scripts.L0.actions[0].pos=v;session.changed()};await session.load();document.querySelector('video').src='/neutral.mp4?session='+new URLSearchParams(location.search).get('session');const update=window.s3fUpdate;window.s3fUpdate=async()=>{window.updated=(window.updated||0)+1;await update()};window.s3fFolderCompare=v=>window.comparison=v;window.s3fFolderSelectRange=(a,b,options)=>{window.range=[a,b];window.rangeOptions=options};window.s3fFolderIssues=v=>window.issues=v;window.s3fFolderPlaySelection=()=>{window.autoplayCalls=(window.autoplayCalls||0)+1;return true};window.ready=true;window.s3fEditorReady=true;window.parent.s3fFolderEditorReady?.(window);</script>`,'text/html');
+ if(url.pathname==='/sam3d_funscript/assets/viewer.html')return send(`<style>body{min-height:2500px}</style><p id="value"></p><video muted controls width="480" height="270"></video><script type="module">import {editorSession} from './editor-session.mjs';let project;const session=editorSession({install:p=>{project=p;document.querySelector('#value').textContent=p.metadata.source.path},snapshot:()=>project,status:()=>{}});window.draft=()=>project;window.edit=v=>{project.scripts.L0.actions[0].pos=v;session.changed()};await session.load();document.querySelector('video').src='/neutral.mp4?session='+new URLSearchParams(location.search).get('session');const update=window.s3fUpdate;window.s3fUpdate=async()=>{window.updated=(window.updated||0)+1;await update()};window.s3fFolderCompare=v=>window.comparison=v;window.s3fFolderSelectRange=(a,b,options)=>{window.range=[a,b];window.rangeOptions=options};window.s3fFolderIssues=v=>window.issues=v;window.s3fFolderPlaySelection=()=>{window.autoplayCalls=(window.autoplayCalls||0)+1;return true};window.ready=true;window.s3fEditorReady=true;window.parent.s3fFolderEditorReady?.(window);</script>`,'text/html');
  const name=path.basename(url.pathname),file=url.pathname.startsWith('/sam3d_funscript/assets/')?path.join(root,'assets',name):url.pathname.startsWith('/extensions/s3f/')?path.join(root,'web',name):null;
  // Reproduce an older main tab that rejects this newer metadata action.
  if(file&&name==='folder.mjs')return send(fs.readFileSync(file,'utf8').replace("'review','review_audio_sync','lease'","'review','lease'"));
@@ -192,15 +234,182 @@ try{
   for(const name of paths.filter(Boolean))await inspect(`[...${F}.document.querySelectorAll('#subfolder-options input')].find(input=>input.value===${JSON.stringify(name)}).click()`);
  };
  const checkedFolders=()=>inspect(`[...${F}.document.querySelectorAll('#subfolder-options input:checked')].map(input=>input.value)`);
- const screenshot=async(name,selector='#editors')=>{
+ const screenshot=async(name,selector='#editors',width=1440)=>{
   if(!process.env.S3F_TEST_SCREENSHOTS)return;
-  await w.call('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+  await w.call('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
   await inspect(`${F}.document.querySelector('${selector}').scrollIntoView({block:'start'})`);await pause(200);
   fs.mkdirSync(process.env.S3F_TEST_SCREENSHOTS,{recursive:true});
   fs.writeFileSync(path.join(process.env.S3F_TEST_SCREENSHOTS,name+'.png'),Buffer.from((await w.call('Page.captureScreenshot')).data,'base64'));
  };
  assert.equal(await inspect(`new Set([...${F}.document.querySelectorAll('[id]')].map(e=>e.id)).size===${F}.document.querySelectorAll('[id]').length`),true,'Folder control IDs are unique');
  assert.equal(await inspect(`[...${F}.document.querySelectorAll('#folder-tool-panels>details')].every(e=>e.hidden)`),true,'Folder tools do not stack above review by default');
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-batch').textContent`),'Check existing drafts (2)');
+ // Having a saved editor is insufficient: approved, empty, set-aside and
+ // currently processing entries must never inflate the draft denominator.
+ const draftEntry=structuredClone(entries[1]);
+ for(const change of [{status:'approved'},{review_pool:null},{civitai_set_aside:true},{audio_sync:true},{processing:true},{draft:false},{auto_quality:{version:5}}]){
+  Object.assign(entries[1],change);await inspect(`${F}.s3fReconnect()`);
+  assert.equal(await inspect(`${F}.document.getElementById('auto-quality-batch').textContent`),'Check existing drafts (1)',JSON.stringify(change));
+  for(const key of Object.keys(entries[1]))delete entries[1][key];Object.assign(entries[1],structuredClone(draftEntry));
+ }
+ entries[1].auto_quality={version:2};await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-batch').textContent`),'Check existing drafts (2)','Older analyses need the alternative-source check');
+ delete entries[1].auto_quality;
+ await inspect(`${M(entries[0])}.draft().timeline.selection=[120,500]`);
+ const analysisTimelineLoads=await inspect(`${T(entries[0])}.loaded||0`);
+ holdAnalysis=true;
+ await click('auto-quality-current');await until(()=>heldAnalyses.length===1,'single draft analysis');
+ assert.equal(await inspect(`${F}.document.getElementById('next').disabled`),false,'Analysis does not block clip navigation');
+ assert.equal(await inspect(`${F}.document.getElementById('approve').disabled`),true,'Approval waits for the updated Main');
+ assert.equal(await inspect(`${F}.document.querySelector('#motion-frame iframe:not(.editor-previous)').inert`),true,'Current editor cannot change while its saved sources are selected');
+ assert.equal(batchPrompt,null,'Draft analysis must not queue detection');
+ holdAnalysis=false;heldAnalyses.splice(0).forEach(resolve=>resolve());
+ await until(()=>inspect(`${F}.document.getElementById('auto-quality-suggestion').textContent.includes('5/5')`),'suggested stars');
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'0','Human rating stays separate');
+ assert.equal(await inspect(`${F}.document.getElementById('clip-tags').value`),'clean auto draft');
+ await until(()=>inspect(`${F}.document.getElementById('auto-quality-progress').textContent.includes('Main updated in 1')`),'updated Main loaded');
+ assert.equal(await inspect(`${M(entries[0])}.draft().scripts.L0.actions[0].pos`),75,'Open Motion Studio displays the selected source immediately');
+ assert.deepEqual(await inspect(`${M(entries[0])}.draft().timeline.selection`),[120,500],'Selecting a better Main preserves the highlighted range');
+ assert.equal(await inspect(`${T(entries[0])}.loaded||0`),analysisTimelineLoads,'Checking curves must not reset the unchanged processing timeline');
+ const cleanSuggestion=structuredClone(entries[0].auto_quality);
+ entries[0].auto_quality={...cleanSuggestion,selection_clear:false,clean:false,reasons:['Right hand and pelvis score similarly. Compare these sources in Motion Studio.']};
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-reason').textContent`),'Ready to review · '+entries[0].auto_quality.reasons[0],'Main-ready text cannot hide an ambiguous source warning');
+ entries[0].auto_quality=cleanSuggestion;await inspect(`${F}.s3fReconnect()`);
+ await selectValue('auto-quality-filter','5');
+ assert.equal(await inspect(`${F}.document.querySelectorAll('#clips option').length`),1);
+ await selectValue('auto-quality-filter','all');
+ await click('auto-quality-use');assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'5');
+ assert.equal(entries[0].quality,0,'Use suggested stars still requires the normal review save');
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-apply').checked`),false,'Automatic stars are opt-in');
+ await selectValue('quality','4');await click('review');
+ await until(()=>inspect(`!${F}.document.getElementById('review').disabled`),'manual rating before auto');
+ await click('auto-quality-apply');
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'5','Opting in also replaces the current existing rating');
+ assert.equal(entries[0].quality,4,'Auto uses the normal review save');
+ assert.equal(await inspect(`${F}.localStorage.getItem('s3f-folder-auto-quality:${folder}')`),'on','Preference is remembered per folder');
+ assert.equal(entries[1].quality,0,'Enabling auto does not bulk-rate unseen clips');
+ entries[0].auto_quality={...cleanSuggestion,level:2};await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'2','New suggestions update the open rating');
+ await click('review');await until(()=>entries[0].quality===2,'automatic rating saved');
+ await until(()=>inspect(`!${F}.document.getElementById('review').disabled`),'automatic save finished');
+ entries[0].auto_quality={...cleanSuggestion,version:4,level:1};await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'2','Old assessments are not automatically applied');
+ entries[0].audio_sync=true;entries[0].auto_quality=cleanSuggestion;await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'2','Audio-sync ratings do not use visual suggestions');
+ entries[0].audio_sync=false;entries[0].auto_quality={...cleanSuggestion,level:2};
+ entries[1].auto_quality={...cleanSuggestion,level:3};await inspect(`${F}.s3fReconnect()`);
+ await selectValue('clips',entries[1].id);
+ await until(()=>inspect(`${F}.s3fFolderIdentity().entry?.id==='${entries[1].id}'&&!${F}.document.getElementById('open').disabled`),'next clip in auto mode');
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'3','Auto applies when opening another clip');
+ await selectValue('clips',entries[0].id);
+ await until(()=>inspect(`${F}.s3fFolderIdentity().entry?.id==='${entries[0].id}'&&!${F}.document.getElementById('open').disabled`),'return to first clip');
+ assert.equal(entries[1].quality,3,'Navigation saves automatic stars');
+ await selectValue('quality','4');await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-apply').checked`),false,'Manual stars disable automatic application');
+ assert.equal(await inspect(`${F}.document.getElementById('quality').value`),'4','Polling preserves manual stars');
+ assert.equal(await inspect(`${F}.localStorage.getItem('s3f-folder-auto-quality:${folder}')`),'off');
+ await click('auto-quality-apply');
+ await inspect(`${F}.document.dispatchEvent(new KeyboardEvent('keydown',{key:'3',altKey:true,bubbles:true}))`);
+ await until(()=>entries[0].quality===3,'keyboard rating saved');
+ await until(()=>inspect(`!${F}.document.getElementById('review').disabled`),'keyboard rating finished');
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-apply').checked`),false,'Keyboard stars also disable auto');
+ entries[0].auto_quality=cleanSuggestion;delete entries[1].auto_quality;entries[1].quality=0;
+ await selectValue('quality','0');await click('review');
+ await until(()=>inspect(`!${F}.document.getElementById('review').disabled`),'reset human rating');
+ await inspect(`${F}.s3fReconnect()`);
+ holdAnalysis=true;await click('auto-quality-batch');await until(()=>heldAnalyses.length===1,'remaining draft analysis');
+ await click('auto-quality-stop');holdAnalysis=false;heldAnalyses.splice(0).forEach(resolve=>resolve());
+ await until(()=>inspect(`${F}.document.getElementById('auto-quality-progress').textContent.includes('Stopped')`),'analysis stopped after clip');
+ assert.equal(entries[2].auto_quality,undefined,'Stopping keeps the next draft unassessed');
+ assert.equal(requests.filter(r=>r.action==='auto_quality'&&r.clip===entries[0].id).length,1,'Batch skips previously assessed drafts');
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-batch').textContent`),'Recheck existing drafts (2)');
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-batch').disabled`),false,'Finishing the first pass cannot permanently disable draft checking');
+ const checksBeforeRepeat=requests.filter(r=>r.action==='auto_quality').length;
+ await click('auto-quality-batch');
+ await until(()=>inspect(`${F}.document.getElementById('auto-quality-progress').textContent.startsWith('2 drafts checked')&&!${F}.document.getElementById('auto-quality-batch').disabled`),'explicit draft recheck');
+ assert.equal(requests.filter(r=>r.action==='auto_quality').length,checksBeforeRepeat+2);
+ assert.equal(entries[2].auto_quality,undefined,'Recheck also excludes existing scripts');
+ // An ordinary curve edit can move the open candidate out of its list on the
+ // next folder poll, without the explicit Analyze button being involved.
+ const secondSuggestion=structuredClone(entries[1].auto_quality);
+ entries[1].review_pool='candidate';entries[1].auto_quality={...cleanSuggestion,signature:'other-candidate'};
+ await inspect(`${F}.s3fReconnect()`);await click('pool-candidate');
+ await inspect(`window.editedMotion=${M(entries[0])};window.editedTimeline=${T(entries[0])};${M(entries[0])}.draft().timeline.selection=[120,500];${M(entries[0])}.edit(63);${M(entries[0])}.s3fFlush()`);
+ assert.equal(states[entries[0].editor_session].project.scripts.L0.actions[0].pos,63,'The curve edit was saved');
+ const retainedScroll=await inspect(`${F}.document.getElementById('motion-frame').scrollIntoView({block:'center'});${M(entries[0])}.scrollTo(0,300);({folder:${F}.scrollY,motion:${M(entries[0])}.scrollY,top:${F}.document.getElementById('motion-frame').getBoundingClientRect().top})`);
+ assert.ok(retainedScroll.folder>0&&retainedScroll.motion>0,'Both review and editor are scrolled before the update');
+ const retainedReads=editorReads.length,retainedOpens=requests.filter(r=>r.action==='open').length;
+ entries[0].review_pool='manual';entries[0].auto_quality={...cleanSuggestion,main_ready:false,clean:false};
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),false,'Editing a candidate cannot hide its editors when the listing refreshes');
+ assert.equal(await inspect(`${F}.document.getElementById('clips').value`),entries[0].id,'Dropdown must still identify the clip being edited');
+ assert.equal(await inspect(`${F}.document.querySelector('#review-carousel [aria-current=true]').dataset.clip`),entries[0].id,'Carousel and dropdown agree on the open clip');
+ assert.equal(await inspect(`${F}.document.getElementById('pool-candidate').textContent`),'Ready to review · 1','An edited clip is retained without inflating the candidate count');
+ assert.equal(await inspect(`${F}.document.getElementById('pool-candidate').getAttribute('aria-pressed')`),'true','Editing does not switch the selected review list');
+ assert.equal(await inspect(`window.editedMotion===${M(entries[0])}&&window.editedTimeline===${T(entries[0])}`),true,'Both editor frames remain mounted');
+ assert.deepEqual(await inspect(`${M(entries[0])}.draft().timeline.selection`),[120,500]);
+ assert.deepEqual(await inspect(`({motion:${M(entries[0])}.scrollY,top:${F}.document.getElementById('motion-frame').getBoundingClientRect().top})`),{motion:retainedScroll.motion,top:retainedScroll.top},'The editor stays at the same place on screen when review controls change height');
+ assert.equal(editorReads.length,retainedReads,'Keeping an edited clip open does not reload its saved draft');
+ assert.equal(requests.filter(r=>r.action==='open').length,retainedOpens,'Refreshing cannot silently open another clip');
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),false,'Later refreshes also preserve the edited clip');
+ await click('next');await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[1].id}'&&!${F}.document.getElementById('review').disabled`),'next candidate after editing');
+ assert.equal(await inspect(`${F}.document.getElementById('selected').textContent`),entries[1].name);
+ await click('pool-all');
+ entries[0].review_pool='candidate';entries[0].auto_quality=cleanSuggestion;
+ entries[1].review_pool='manual';entries[1].auto_quality=secondSuggestion;
+ await inspect(`${F}.s3fReconnect()`);await selectValue('clips',entries[0].id);
+ await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[0].id}'&&!${F}.document.getElementById('auto-quality-current').disabled`),'candidate restored');
+ // A curated pass has two outcomes; neither reruns detection.
+ await click('pool-candidate');
+ assert.equal(await inspect(`${F}.document.querySelectorAll('#clips option').length`),1);
+ analysisSuggestion={main_ready:false,level:4,clean:false};
+ await click('auto-quality-current');
+ await until(async()=>entries[0].review_pool==='manual'&&await inspect(`!${F}.document.getElementById('auto-quality-current').disabled`),'candidate reassessed as manual');
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),false,'Reclassification cannot make the open editor disappear');
+ assert.equal(await inspect(`${F}.document.getElementById('clips').value`),entries[0].id,'The analyzed clip remains selected');
+ assert.equal(await inspect(`${F}.document.getElementById('pool-candidate').textContent`),'Ready to review · 0','Keeping the clip open does not falsify the pool count');
+ assert.equal(await inspect(`${F}.document.getElementById('pool-hint').textContent.includes('Manual drafts')`),true);
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),false,'Background listing refresh keeps the analyzed clip open');
+ await click('pool-candidate');
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),true,'Explicitly choosing a review list restores its normal filter');
+ await click('pool-manual');analysisSuggestion=null;await click('auto-quality-current');
+ await until(async()=>entries[0].review_pool==='candidate'&&await inspect(`!${F}.document.getElementById('auto-quality-current').disabled`),'manual reassessed as candidate');
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),false,'Promotion also preserves the editor in the current view');
+ await click('pool-candidate');
+ await click('manual-next');
+ await until(()=>inspect(`${F}.document.getElementById('pool-manual').textContent.includes('2')`),'returned draft');
+ assert.equal(entries[0].status,'pending');assert.equal(entries[0].manual_review,true);
+ assert.equal(await inspect(`${F}.document.getElementById('clip-workbench').hidden`),true,'Empty curated view cannot show the declined clip for approval');
+ await click('pool-manual');await until(()=>inspect(`!${F}.document.getElementById('auto-quality-current').disabled`),'manual draft view');
+ await click('auto-quality-current');
+ await until(()=>inspect(`!${F}.document.getElementById('auto-quality-current').disabled`),'reassessed declined draft');
+ assert.equal(entries[0].review_pool,'manual');
+ await click('pool-all');
+ // Simulate newly processed candidates; user rejection remains attached only
+ // to the prior draft. The second candidate has a human rating to preserve.
+ delete entries[0].manual_review;entries[0].review_pool='candidate';
+ entries[1].review_pool='candidate';entries[1].quality=3;
+ entries[1].auto_quality={...entries[0].auto_quality,signature:'second',level:4};
+ await inspect(`${F}.s3fReconnect()`);await click('pool-candidate');
+ // Navigate away and back to reset the explicit Unrated choice made above.
+ await click('next');await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[1].id}'&&!${F}.document.getElementById('next').disabled`),'second candidate');
+ await click('previous');await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[0].id}'&&!${F}.document.getElementById('approve-next').disabled`),'first candidate');
+ await click('approve-next');
+ await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[1].id}'&&!${F}.document.getElementById('approve-next').disabled`),'approve candidate and advance');
+ assert.equal(entries[0].quality,5,'Final approval accepts the suggested stars');
+ assert.equal(entries[0].status,'approved');
+ await click('approve-next');await until(()=>entries[1].status==='approved','approve human-rated candidate');
+ assert.equal(entries[1].quality,3,'The reviewer’s existing rating wins');
+ await click('pool-all');
+ for(const entry of entries.slice(0,2)){entry.status='pending';entry.quality=0;entry.existing=[];}
+ writes.length=0;
+ for(const entry of entries){delete entry.auto_quality;delete entry.tags;delete entry.tag_sources;delete entry.review_pool;}
+ await inspect(`${F}.s3fReconnect()`);
+ await selectValue('clips',entries[0].id);await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[0].id}'&&!${F}.document.getElementById('review').disabled`),'initial clip restored');
+ await click('timeline-tab');
  await click('tool-bulk-review-panel');
  assert.equal(await inspect(`${F}.document.querySelector('#tool-bulk-review-panel').getAttribute('aria-expanded')`),'true');
  await click('tool-tags-panel');
@@ -369,8 +578,8 @@ try{
  assert.equal(await inspect(`${F}.document.querySelector('#bulk-count').textContent`),'1 clips to process');
  // Presets, issue navigation and saved versions are available without exporting.
  await until(()=>inspect(`!${F}.document.querySelector('#save-preset').disabled`),'preset ready');
- await inspect(`${F}.document.querySelector('#preset-anchor').value='mouth'`);await click('save-preset');
- try{await until(()=>preset?.preferred_anchor==='mouth','preset saved')}catch(error){console.error(JSON.stringify({preset,status:await inspect(`${F}.document.querySelector('#status').textContent`),recent:requests.slice(-8)},null,2));throw error}
+ await inspect(`${F}.document.querySelector('#preset-anchor').value='chest'`);await click('save-preset');
+ try{await until(()=>preset?.preferred_anchor==='chest','preset saved')}catch(error){console.error(JSON.stringify({preset,status:await inspect(`${F}.document.querySelector('#status').textContent`),recent:requests.slice(-8)},null,2));throw error}
  await until(()=>inspect(`!${F}.document.querySelector('#next-issue').disabled`),'issues loaded');await click('timeline-tab');await click('next-issue');
  await until(()=>inspect(`JSON.stringify(${M(entries[1])}.range)==='[100,500]'`),'issue selects range');
  assert.equal(await selectedTab(),'motion-tab','Review flags reveal Motion Studio');
@@ -390,7 +599,12 @@ try{
  // Folder checkboxes combine disjoint and nested folders without duplicate jobs.
  const extraEntries=[['other/c.mp4','pending'],['sub/nested/d.mp4','pending'],['submarine/excluded.mp4','pending'],['other/existing.mp4','existing'],['other/ready.mp4','pending'],['other/ignored.mp4','ignored']].map(([name,status],i)=>({...entries[1],id:(10+i).toString(16).repeat(32),name,status,existing:status==='existing'?['existing.funscript']:[],batch_result:name.includes('ready')?'ready':undefined}));
  entries.push(...extraEntries);
+ extraEntries[0].foley_categories=[{take:'c'.repeat(32),category_paths:['Sound/Rain']}];
  await inspect(`${F}.s3fReconnect()`);
+ await chooseFolders(['Sound/Rain']);
+ assert.equal(await inspect(`${F}.document.querySelector('#bulk-count').textContent`),'1 clips to process','Foley category includes its source clip');
+ await chooseFolders(['other','Sound/Rain']);
+ assert.equal(await inspect(`${F}.document.querySelector('#bulk-count').textContent`),'1 clips to process','Physical and Foley classifications share one queue entry');
  await chooseFolders([]);
  assert.equal(await inspect(`${F}.document.querySelector('#bulk').disabled`),true,'Clearing folders cannot start a whole-library batch');
  assert.equal(await inspect(`${F}.document.querySelector('#bulk-count').textContent`),'0 clips to process');
@@ -486,6 +700,33 @@ try{
  assert.equal(await inspect(`${F}.document.querySelector('#dataset-progress').textContent.includes('3 with scripts · 1 metadata only')`),true,'Upload distinguishes video metadata from scripts');
  assert.equal(await inspect(`${F}.document.querySelector('#status').classList.contains('error')`),false,'Successful retry clears the earlier save error');
  await screenshot('dataset-complete','#folder-tools');
+ // Encryption is opt-in; category/key are chosen explicitly. Simulation needs no HF login.
+ await selectValue('dataset-mode','encrypted');
+ assert.equal(await inspect(`${F}.document.querySelector('#dataset-category').value`),'');
+ assert.equal(await inspect(`${F}.document.querySelector('#dataset-key').value`),'');
+ assert.equal(await inspect(`${F}.document.querySelector('#dataset-upload').disabled`),true);
+ await selectValue('dataset-category','Example month');
+ await inspect(`for(const id of ['dataset-key','dataset-key-confirm']){const el=${F}.document.getElementById(id);el.value='synthetic-browser-test-key';el.dispatchEvent(new Event('input'));}`);
+ await until(()=>inspect(`!${F}.document.querySelector('#dataset-simulate').disabled`),'selected category and matching key allow simulation');
+ datasetState.encryption_supported=false;await click('dataset-refresh');
+ await until(()=>inspect(`${F}.document.querySelector('#dataset-simulate').disabled&&${F}.document.querySelector('#dataset-upload').disabled`),'old backend cannot silently upload encrypted selection in plaintext');
+ datasetState.encryption_supported=true;datasetState.authenticated=false;datasetState.available=false;
+ await click('dataset-refresh');
+ await until(()=>inspect(`!${F}.document.querySelector('#dataset-simulate').disabled&&${F}.document.querySelector('#dataset-upload').disabled`),'simulation needs no HF package or login');
+ await inspect(`${F}.document.querySelector('#dataset-key-confirm').value='wrong';${F}.document.querySelector('#dataset-key-confirm').dispatchEvent(new Event('input'));`);
+ assert.equal(await inspect(`${F}.document.querySelector('#dataset-simulate').disabled`),true,'confirmation must match');
+ await inspect(`${F}.document.querySelector('#dataset-key-confirm').value='synthetic-browser-test-key';${F}.document.querySelector('#dataset-key-confirm').dispatchEvent(new Event('input'));`);
+ await screenshot('dataset-encryption','#folder-tools');
+ const reviewCalls=requests.filter(r=>r.action==='review').length;
+ await click('dataset-simulate');await until(()=>datasetSnapshots.length===2,'encrypted simulation requested');
+ assert.deepEqual(requests.filter(r=>r.action==='dataset_upload').at(-1),{action:'dataset_upload',repo:'tester/Example',use_folder_approval:true,encrypted:true,category:'Example month',encryption_key:'synthetic-browser-test-key',simulate:true});
+ assert.equal(requests.filter(r=>r.action==='review').length,reviewCalls,'simulation does not save review edits');
+ assert.equal(await inspect(`${F}.document.querySelector('#dataset-key').value`),'synthetic-browser-test-key','key retained after request');
+ assert.equal(await inspect(`${F}.sessionStorage.getItem('s3f-dataset-key:${folder}')`),'synthetic-browser-test-key');
+ datasetState={...datasetState,repo:'tester/Example',authenticated:true,available:true,busy:false,job:{stage:'simulated',result:{videos:1,variants:1,scripts:1}}};
+ await click('dataset-refresh');await until(()=>inspect(`${F}.document.querySelector('#dataset-progress').textContent.includes('Nothing uploaded')`),'simulation distinguished from publication');
+ assert.equal(await inspect(`${F}.document.querySelector('#dataset-result').hidden`),false,'previous upload result remains');
+ await selectValue('dataset-mode','public');
  const expectedIds=[entries[1].id,extraEntries[0].id,extraEntries[1].id];
  await click('preflight');
  await until(()=>inspect(`!${F}.document.querySelector('#preflight').disabled`),'multi-folder preflight');
@@ -541,6 +782,34 @@ try{
  assert.equal(await selectedTab(),'motion-tab','ComfyUI reconnect does not change the editor tab');
  assert.equal(await inspect(`${M(entries[2])}.autoplayCalls||0`),0,'Reconnect does not auto-play');
  await inspect(`${T(entries[2])}.s3fTimelineApply()`);
+ // Reprocessing emits lightweight status; keep the snapshot in both host and
+ // workspace, then approve the edited Main through the actual replacement button.
+ const replacementSnapshot=scriptVersions(entries[2]);
+ await host.evaluate(`(async()=>{const {updateFolderNode}=await import('/extensions/s3f/folder.mjs?v=replace-scripts-1');const {refreshWorkspaces}=await import('/extensions/s3f/workspace.mjs');updateFolderNode(app.graph._nodes[0],'${folder}',${JSON.stringify(entries[2])});await refreshWorkspaces();})()`);
+ assert.deepEqual(await host.evaluate('app.graph._nodes[0].properties.s3f_folder_entry.script_versions'),replacementSnapshot);
+ // Also survive a stale host supplying an entry without hashes.
+ await host.evaluate(`(async()=>{app.graph._nodes[0].properties.s3f_folder_entry=${JSON.stringify(entries[2])};await (await import('/extensions/s3f/workspace.mjs')).refreshWorkspaces();})()`);
+ assert.deepEqual(await inspect(`${F}.s3fFolderIdentity().entry.script_versions`),replacementSnapshot);
+ // ComfyUI's reactive node properties can pass Proxy objects through the
+ // direct window callback. postMessage must receive plain JSON data.
+ await host.evaluate(`(async()=>{const wrap=value=>value&&typeof value==='object'?new Proxy(value,{get:(target,key)=>wrap(Reflect.get(target,key))}):value;app.graph._nodes[0].properties.s3f_folder_entry=wrap({...app.graph._nodes[0].properties.s3f_folder_entry,script_versions:${JSON.stringify(replacementSnapshot)}});await (await import('/extensions/s3f/workspace.mjs')).refreshWorkspaces();})()`);
+ await until(()=>inspect(`!${F}.document.querySelector('#approve').disabled`),'replacement after processing');
+ await click('approve');await until(()=>writes.length===3,'replace edited script');
+ assert.equal(writes.at(-1).scripts.L0.actions[0].pos,61);
+ assert.deepEqual(requests.filter(r=>r.action==='approve').at(-1).expected,replacementSnapshot);
+ await until(()=>inspect(`!${F}.document.querySelector('#approve').disabled`),'replacement completed');
+ assert.deepEqual(await inspect(`${F}.s3fFolderIdentity().entry.script_versions`),scriptVersions(entries[2]),'Successful replacement updates the snapshot');
+ await inspect(`${M(entries[2])}.edit(62)`);
+ sidecarGenerations.set(entries[2].id,100); // Another application changes the saved script.
+ await click('approve');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent.includes('Matching scripts exist or changed')&&!${F}.document.querySelector('#approve').disabled`),'external change guarded');
+ assert.equal(writes.length,3,'A real external edit remains protected');
+ await selectValue('clips',entries[2].id);
+ await until(()=>inspect(`!${F}.document.querySelector('#approve').disabled`),'reopened replacement');
+ assert.equal(await inspect(`${M(entries[2])}.draft().scripts.L0.actions[0].pos`),62,'Reopening preserves edited Main');
+ await click('approve');await until(()=>writes.length===4,'replace after reviewing changed sidecar');
+ await until(()=>inspect(`!${F}.document.querySelector('#approve').disabled`),'replacement ready for navigation');
+ assert.equal(writes.at(-1).scripts.L0.actions[0].pos,62);
  // Invalid sender cannot approve a different video through the host bridge.
  const before=requests.filter(r=>r.action==='approve').length;await host.evaluate(`window.postMessage({type:'s3f-folder-action',folder:'${folder}',node:9,request:'forged',action:'approve',clip:'${entries[1].id}'},location.origin)`);await pause(100);assert.equal(requests.filter(r=>r.action==='approve').length,before);
  // Fast review shortcuts work from the embedded editor, including approve/ignore-and-next.
@@ -551,14 +820,15 @@ try{
  await until(()=>inspect(`!${F}.document.querySelector('#approve-next').disabled`),'approve next ready');
  await click('approve-next');
  await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${entries[2].editor_session}')&&${M(entries[2])}.ready&&!${F}.document.querySelector('#ignore-next').disabled`),'approve advances');
- assert.equal(writes.length,3);
+ assert.equal(writes.length,5);
  await click('ignore-next');
  await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${entries[0].editor_session}')&&${M(entries[0])}.ready&&!${F}.document.querySelector('#next').disabled`),'ignore advances');
- assert.equal(entries[2].status,'ignored');assert.equal(writes.length,3);
+ assert.equal(entries[2].status,'ignored');assert.equal(writes.length,5);
  // Remote browser lives inside Folder and joins existing clips before any network browsing.
  await click('civitai-tab');await until(()=>inspect(`${F}.document.querySelectorAll('.civitai-card').length===2`),'existing downloads');
  await inspect(`${F}.document.querySelector('#cv-grid').scrollIntoView()`);
- await until(()=>thumbnailRequests.includes(entries[0].id)&&thumbnailRequests.includes(entries[1].id),'local thumbnails loaded');
+ await until(()=>thumbnailRequests.includes(entries[0].id)&&thumbnailRequests.includes(entries[1].id),'local thumbnails requested');
+ await until(()=>inspect(`[...${F}.document.querySelectorAll('.civitai-card video')].every(v=>v.poster.includes('/thumbnail/'))`),'local gallery thumbnails loaded');
  assert.equal(videoRequests.length,0,'Thumbnails do not preload or play local videos');
  assert.equal(await inspect(`[...${F}.document.querySelectorAll('.civitai-card video')].every(v=>v.paused&&v.poster.includes('/thumbnail/'))`),true);
  assert.equal(remotePages,0);assert.equal(downloads.length,0);
@@ -680,12 +950,12 @@ try{
  await inspect(`${F}.document.querySelector('[data-start]').click()`);await until(()=>batchRunning&&downloads.length===2,'server queue submitted');
  const staged=entries.filter(e=>e.civitai_temporary);assert.equal(staged.length,2);
  assert.equal(JSON.parse(batchPrompt.output['9'].inputs.plan_json).folder_queue.ticket,clipQueue.ticket);
- assert.equal(writes.length,3,'Download and bulk must not approve');assert.equal(downloads.includes('406'),false);
+ assert.equal(writes.length,5,'Download and bulk must not approve');assert.equal(downloads.includes('406'),false);
  await inspect(`${F}.document.querySelector('[data-id="406"] .cv-check').click()`);await click('cv-process');
  await until(()=>inspect(`${F}.document.querySelectorAll('.cv-queue-list li').length===3&&${F}.document.querySelector('.cv-queue-list li:last-child strong').textContent.includes('406')`),'add to running queue');
  await inspect(`${F}.document.querySelector('.cv-queue-list li:last-child button:last-child').click()`);
  await until(()=>clipQueue.items.length===2,'remove waiting clip');assert.deepEqual(clipQueue.items.map(i=>i.id),['404','405']);assert.equal(downloads.includes('406'),false);
- for(const e of staged){e.processing=false;e.batch_result='ready';}batch.stage='complete';batch.completed=staged.map(e=>e.name);batch.current=batch.current_id=null;batchRunning=false;batchComplete=true;
+ for(const e of staged){e.processing=false;e.batch_result='ready';e.draft=true;}batch.stage='complete';batch.completed=staged.map(e=>e.name);batch.current=batch.current_id=null;batchRunning=false;batchComplete=true;
  clipQueue.stage='complete';for(const item of clipQueue.items)item.state='ready';
  await until(()=>inspect(`${F}.document.querySelector('#status').textContent.includes('Batch finished')`),'selected batch complete');
  await click('cv-refresh');
@@ -697,7 +967,8 @@ try{
  await until(()=>releaseOpen,'held slow review open');
  assert.equal(await inspect(`${F}.document.querySelector('#cv-back').disabled`),false);
  await click('cv-edit-review');assert.equal(await inspect(`${F}.document.querySelectorAll('#cv-list-rows li').length`),2);
- await click('cv-next');await click('cv-back');
+ assert.equal(await inspect(`${F}.document.querySelector('.review-card[data-direction="1"]').disabled`),false,'Carousel can skip a slow open');
+ await inspect(`${F}.document.querySelector('.review-card[data-direction="1"]').click()`);await click('cv-back');
  assert.equal(await inspect(`${F}.document.querySelector('#cv-review-panel').hidden`),true,'Back remains available during loading');
  const beforeDismiss=requests.filter(r=>r.action==='open').length;
  holdOpenClip=null;releaseOpen();releaseOpen=null;await pause(300);
@@ -708,10 +979,10 @@ try{
  holdOpenClip=staged[0].id;failOpenClip=staged[0].id;
  await inspect(`${F}.document.querySelector('.cv-queue-list li button').click()`);
  await until(()=>releaseOpen,'queue clip opening');
- assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true,'Previous clip is hidden until the requested queue clip opens');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').inert&&${F}.getComputedStyle(${F}.document.querySelector('#current')).visibility==='hidden'`),true,'Previous clip stays covered and inert until the requested queue clip opens');
  holdOpenClip=null;releaseOpen();releaseOpen=null;
  await until(()=>inspect(`${F}.document.querySelector('#cv-review-status').textContent.includes('Temporary clip open failure')`),'queue open error');
- assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true,'Failed opening cannot show a different clip');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').inert&&${F}.getComputedStyle(${F}.document.querySelector('#current')).visibility==='hidden'`),true,'Failed opening cannot show a different clip');
  assert.equal(await inspect(`${F}.document.querySelector('#cv-approve').disabled&&${F}.document.querySelector('#cv-process-one').disabled`),true);
  failOpenClip=null;await click('cv-back');
  await inspect(`${F}.document.querySelector('[data-review]').click()`);
@@ -727,20 +998,29 @@ try{
  await until(()=>inspect(`!${F}.document.querySelector('#cv-approve').disabled`),'ready after draft refresh');
  assert.equal(downloads.length,2,'Review does not redownload generated clips');
  assert.equal(batchRunning,false,'Review does not enqueue already generated drafts');
+ await click('prefetch');
+ await until(()=>inspect(`${F}.document.querySelector('#prefetch-status').textContent==='Nearby clips ready'`),'Civitai successor preloaded');
+ assert.equal(await inspect(`${F}.document.querySelector('#prefetch').closest('#cv-review-panel')!==null`),true,'Civitai review exposes the same preload preference');
+ await inspect(`window.civitaiWarmMotion=${F}.document.querySelector('iframe.editor-prefetch[data-kind="motion"]');true`);
+ const departingRequests=requests.length,readsBeforeApprove=editorReads.length;
  await inspect(`${M(staged[0])}.edit(88)`);await click('cv-approve');
  await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${staged[1].editor_session}')&&${M(staged[1])}.ready&&!${F}.document.querySelector('#cv-reject').disabled`),'approve and next');
- assert.equal(writes.length,4);assert.equal(writes[3].scripts.L0.actions[0].pos,88,'Approval flushes manual edits');assert.ok(staged[0].name.startsWith('Dance/'));assert.equal(staged[0].civitai_temporary,false);
+ assert.equal(await inspect(`window.civitaiWarmMotion.contentWindow===${M(staged[1])}`),true,'Approve promotes the Civitai preloaded editor');
+ assert.ok(editorReads.slice(readsBeforeApprove).some(r=>r.session===staged[1].editor_session&&r.status===304),'Promotion validates the next draft without downloading it again');
+ assert.equal(requests.slice(departingRequests).some(r=>r.clip===staged[0].id&&r.action==='issues'),false,'Approval does not reload review checks for the departing clip');
+ await click('prefetch');
+ assert.equal(writes.length,6);assert.equal(writes[5].scripts.L0.actions[0].pos,88,'Approval flushes manual edits');assert.ok(staged[0].name.startsWith('Dance/'));assert.equal(staged[0].civitai_temporary,false);
  await click('cv-reject');await until(()=>!entries.includes(staged[1]),'reject temporary');
  await until(()=>inspect(`${F}.document.querySelector('#cv-review-panel').hidden`),'review ends');
  assert.equal(entries.includes(staged[0]),true);assert.equal(entries.includes(entries[0]),true);assert.equal(downloads.length,2,'Review reuses downloaded videos');
- await inspect(`${F}.document.querySelector('[data-id="406"] button').click()`);
+ await inspect(`${F}.document.querySelector('[data-id="406"] .controls button').click()`);
  await until(()=>batchRunning&&downloads.includes('406'),'single review auto-processing');
  const undecided=entries.find(e=>e.civitai_id==='406');assert.deepEqual(JSON.parse(batchPrompt.output['9'].inputs.plan_json).folder_batch.clip_ids,[undecided.id]);
  undecided.processing=false;undecided.batch_result='ready';batch.stage='complete';batch.current=batch.current_id=null;batch.completed=[undecided.name];batchRunning=false;batchComplete=true;
  await until(()=>inspect(`${F}.document.querySelector('#status').textContent.includes('Batch finished')&&!${F}.document.querySelector('#cv-later').disabled&&${M(undecided)}.ready`),'single clip complete');
  await inspect(`${M(undecided)}.edit(64)`);await click('cv-later');
  await until(()=>inspect(`${F}.document.querySelector('#cv-review-panel').hidden`),'leave unsorted');
- assert.equal(states[undecided.editor_session].project.scripts.L0.actions[0].pos,64);assert.equal(undecided.civitai_temporary,true);assert.equal(writes.length,4);
+ assert.equal(states[undecided.editor_session].project.scripts.L0.actions[0].pos,64);assert.equal(undecided.civitai_temporary,true);assert.equal(writes.length,6);
  assert.equal(await inspect(`${F}.document.querySelector('#cv-resume').textContent`),'Review temporary clips (1)');
  await click('cv-refresh');
  await until(()=>inspect(`${F}.document.querySelector('[data-id="406"] .cv-state').textContent.includes('Draft ready')`),'completed clip refreshed in gallery');
@@ -754,7 +1034,7 @@ try{
  // Refresh processing status before choosing Auto-process for a cached gallery card.
  undecided.batch_result=null;await click('cv-refresh');
  await until(()=>inspect(`!${F}.document.querySelector('[data-id="406"] .cv-state').textContent.includes('Draft ready')`),'old gallery snapshot');
- undecided.batch_result='ready';await inspect(`${F}.document.querySelector('[data-id="406"] button').click()`);
+ undecided.batch_result='ready';await inspect(`${F}.document.querySelector('[data-id="406"] .controls button').click()`);
  await until(()=>inspect(`!${F}.document.querySelector('#cv-approve').disabled`),'fresh draft recognized');
  assert.equal(batchRunning,false,'A refreshed generated draft must not be automatically processed again');
  await click('cv-back');
@@ -767,7 +1047,7 @@ try{
  await inspect(`${F}.document.querySelector('.cv-queue-list li:last-child button').click()`);
  await until(()=>inspect(`${F}.document.querySelector('#cv-review-status').textContent.includes('moved or changed')`),'missing copy explained');
  assert.equal(requests.filter(r=>r.action==='open').length,opensBeforeMissing,'No substitute video is silently opened');
- assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true);
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').inert`),true);
  clipQueue.items.pop();await click('cv-back');
  await inspect(`${F}.scrollTo(0,0)`);fs.writeFileSync(path.join(captures,'gallery.png'),Buffer.from((await w.call('Page.captureScreenshot')).data,'base64'));
  await click('local-tab');assert.equal(await inspect(`${F}.document.querySelector('#local-panel').hidden`),false);
@@ -780,6 +1060,35 @@ try{
  assert.equal(await inspect(`${F}.document.querySelector('#approve').disabled&&${F}.document.querySelector('#approve-next').disabled`),true,'Destination is required');
  assert.match(await inspect(`${F}.document.querySelector('#approval-hint').textContent`),/temporary download.*destination category/i);
  assert.equal(await inspect(`[...${F}.document.querySelectorAll('#approval-categories option')].some(o=>o.value==='Reviewed/Dance')`),true,'Saved empty categories are suggested after browsing');
+ await inspect(`(()=>{const input=${F}.document.querySelector('#approval-category');input.focus();window.categoryOption=${F}.document.querySelector('#approval-categories option');input.value='Reviewed/Lo';input.dispatchEvent(new Event('input'));})()`);
+ assert.equal(await inspect(`window.categoryOption===${F}.document.querySelector('#approval-categories option')`),true,'Typing must not rebuild the open category suggestions');
+ const suggestedBefore=await inspect(`${F}.document.querySelector('#approval-categories').options.length`);
+ entries[0].category_hint='New background category';
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-categories').options.length`),suggestedBefore,'Background refresh defers changed suggestions until the input loses focus');
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Reviewed/Lo','Polling preserves the typed destination');
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').hasAttribute('list')`),false,'Category picker does not use the browser-positioned datalist popup');
+ await inspect(`(()=>{const input=${F}.document.querySelector('#approval-category');input.value='reviewed dance';input.dispatchEvent(new Event('input'));window.categoryMatch=${F}.document.querySelector('#approval-category-list [role=option]');})()`);
+ assert.deepEqual(await inspect(`({name:window.categoryMatch.querySelector('strong').textContent,parent:window.categoryMatch.querySelector('small').textContent})`),{name:'Dance',parent:'Reviewed'},'Search matches separate words across the folder path and shows parent context');
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`window.categoryMatch===${F}.document.querySelector('#approval-category-list [role=option]')`),true,'Background refresh preserves the visible options');
+ await inspect(`${F}.document.querySelector('#approval-category').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Reviewed/Dance','Enter selects the complete category path');
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').getAttribute('aria-expanded')`),'false','Choosing a category closes the picker');
+ for(const width of [1440,720,390]){
+  await w.call('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
+  await inspect(`${F}.document.querySelector('#approval-category').scrollIntoView({block:'center'});${F}.document.querySelector('#approval-category').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}))`);
+  await pause(50);
+  assert.equal(await inspect(`(()=>{const d=${F}.document,input=d.querySelector('#approval-category').getBoundingClientRect(),menu=d.querySelector('.category-picker-menu').getBoundingClientRect();return Math.abs(input.left-menu.left)<1&&Math.abs(input.width-menu.width)<1&&menu.top>=0&&menu.bottom<=${F}.innerHeight+1;})()`),true,`Category popup follows the field and fits vertically at ${width}px`);
+  await inspect(`${F}.document.querySelector('#approval-category').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);
+ }
+ await w.call('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+ await inspect(`(()=>{const input=${F}.document.querySelector('#approval-category');input.value='New folder/New category';input.dispatchEvent(new Event('input'));${F}.document.querySelector('.category-picker-new').click();})()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'New folder/New category','A new category can still be staged without approving or moving the clip');
+ assert.equal(localDrafts[0].civitai_temporary,true);
+ await inspect(`${F}.document.querySelector('#approval-category').blur()`);
+ assert.equal(await inspect(`[...${F}.document.querySelector('#approval-categories').options].some(o=>o.value==='New background category')`),true,'New categories become available after editing');
+ delete entries[0].category_hint;
  await inspect(`${F}.document.querySelector('#approval-category').value='Reviewed/Local';${F}.document.querySelector('#approval-category').dispatchEvent(new Event('input'));${M(localDrafts[0])}.edit(77)`);
  assert.equal(await inspect(`${F}.document.querySelector('#approve').disabled`),false);
  const localWrites=writes.length;failSave=true;await click('approve');
@@ -790,7 +1099,8 @@ try{
  await inspect(`${F}.document.querySelector('#current').scrollIntoView({block:'start'})`);
  fs.writeFileSync(path.join(approvalCaptures,'local-approval.png'),Buffer.from((await w.call('Page.captureScreenshot')).data,'base64'));
  await click('approve');
- await until(()=>inspect(`${F}.document.querySelector('#approval-destination').hidden&&!${F}.document.querySelector('#approve').disabled`),'temporary approved in local view');
+ await until(()=>inspect(`!${F}.document.querySelector('#move-category').hidden&&!${F}.document.querySelector('#approve').disabled`),'temporary approved in local view');
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Reviewed/Local','Approved clip now shows its actual category');
  assert.equal(localDrafts[0].civitai_temporary,false);assert.equal(localDrafts[0].name,'Reviewed/Local/Neutral_civitai_707_original.mp4');
  assert.equal(writes.length,localWrites+1);assert.equal(writes.at(-1).scripts.L0.actions[0].pos,77,'Local temporary approval saves current Main edits');
  assert.equal(await inspect(`${F}.s3fFolderIdentity().entry.id`),localDrafts[0].id,'Approve stays on this clip');
@@ -803,6 +1113,43 @@ try{
  assert.equal(localDrafts[1].name,'Dance/Neutral_civitai_708_original.mp4');assert.equal(writes.length,localWrites+2);
  assert.equal(await inspect(`${F}.document.querySelector('#local-panel').hidden`),false,'Approval does not redirect to a second reviewer');
  await inspect(`${F}.document.querySelector('#search').value='';${F}.document.querySelector('#search').dispatchEvent(new Event('input'))`);
+ // Local Civitai copies can be recategorized without approval or losing edits.
+ // Older imported copies have an ID in their filename, but no managed record.
+ stageClip({id:'709',category:'Stale hint'});const localCopy=entries.at(-1);
+ Object.assign(localCopy,{name:'Reviewed/Before/Neutral_civitai_709_original.mp4',civitai_temporary:false,status:'existing',existing:['Neutral_civitai_709_original.funscript'],quality:4,audio_sync:true,tags:['neutral']});delete localCopy.civitai_id;
+ await inspect(`${F}.s3fReconnect()`);await chooseFolders(['Reviewed/Before']);await selectValue('clips',localCopy.id);
+ await until(()=>inspect(`${F}.s3fFolderIdentity().entry.id==='${localCopy.id}'&&!${F}.document.querySelector('#review').disabled&&!${F}.document.querySelector('#motion-frame').hasAttribute('aria-busy')`),'local category review');
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-destination').hidden`),false);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Reviewed/Before','Use the actual folder, not an old destination hint');
+ assert.equal(await inspect(`${F}.document.querySelector('#move-category').disabled`),true,'No move is needed for the current folder');
+ await inspect(`window.categoryEditor=${M(localCopy)};window.categoryTimeline=${T(localCopy)};${M(localCopy)}.edit(74);${F}.document.querySelector('#note').value='Keep my review';${F}.document.querySelector('#note').dispatchEvent(new Event('input'));${F}.document.querySelector('#approval-category').value='Reviewed/After';${F}.document.querySelector('#approval-category').dispatchEvent(new Event('input'))`);
+ const categoryWrites=writes.length,movesBefore=requests.filter(r=>r.action==='civitai_category').length;
+ failSave=true;await click('move-category');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent.includes('Temporary save failure')&&!${F}.document.querySelector('#move-category').disabled`),'category waits for saved edits');
+ assert.equal(requests.filter(r=>r.action==='civitai_category').length,movesBefore,'Failed editor flush never reaches the move endpoint');
+ assert.equal(localCopy.name,'Reviewed/Before/Neutral_civitai_709_original.mp4');
+ failSave=false;categoryConflict=true;await click('move-category');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent.includes('already has a matching video')&&!${F}.document.querySelector('#move-category').disabled`),'category conflict allows retry');
+ assert.equal(localCopy.name,'Reviewed/Before/Neutral_civitai_709_original.mp4');
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Reviewed/After','Failed move preserves typed destination');
+ categoryConflict=false;await click('move-category');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent.startsWith('Moved to Reviewed/After')&&!${F}.document.querySelector('#review').disabled`),'local category move');
+ assert.equal(localCopy.name,'Reviewed/After/Neutral_civitai_709_original.mp4');
+ assert.equal(states[localCopy.editor_session].project.scripts.L0.actions[0].pos,74,'Moving flushes the current draft first');
+ assert.deepEqual([localCopy.status,localCopy.quality,localCopy.audio_sync,localCopy.note,localCopy.tags],['existing',4,true,'Keep my review',['neutral']]);
+ assert.equal(writes.length,categoryWrites,'Moving never approves or overwrites the saved scripts');
+ assert.equal(await inspect(`${F}.s3fFolderIdentity().entry.id`),localCopy.id);
+ assert.equal(await inspect(`window.categoryEditor===${M(localCopy)}&&window.categoryTimeline===${T(localCopy)}`),true,'Move keeps both editors open');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),false,'Current clip remains visible outside the old folder filter');
+ assert.match(await inspect(`${F}.document.querySelector('#selected').textContent`),/^Reviewed\/After\//);
+ assert.equal(await inspect(`${F}.document.querySelector('#move-category').disabled`),true,'Applied destination is no longer pending');
+ assert.equal(await inspect(`${M(localCopy)}.s3fEditorRevision()`),states[localCopy.editor_session].revision,'Move refreshes editor revision for further edits');
+ const categoryCaptures=path.join(root,'development/review-category');fs.mkdirSync(categoryCaptures,{recursive:true});
+ await inspect(`${F}.document.querySelector('#current').scrollIntoView({block:'start'})`);
+ fs.writeFileSync(path.join(categoryCaptures,'local-review.png'),Buffer.from((await w.call('Page.captureScreenshot')).data,'base64'));
+ await click('approve');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent.startsWith('Approved')&&!${F}.document.querySelector('#approve').disabled`),'approval still works after category move');
+ assert.equal(localCopy.status,'approved');assert.equal(writes.length,categoryWrites+1);
  // Random review mixes folders, keeps its order through saves/polls, and resumes.
  const addReviewClip=(name,number)=>{
   const id=number.toString(16).repeat(16),entry={id,name,status:'pending',timeline:'8'+id.slice(1),editor_session:'9'+id.slice(1),draft:true,batch_result:'ready',quality:0,existing:[],note:''};
@@ -865,25 +1212,25 @@ try{
  await readyClip(entries.find(e=>e.id===retainedClip));
  await selectValue('review-order','alphabetical');assert.equal(await inspect(`${F}.document.querySelector('#reshuffle').disabled`),true);
  assert.deepEqual(await reviewIds(),entries.filter(e=>e.status!=='ignored').map(e=>e.id),'Alphabetical mode restores the server listing order');
- // One saved clip ahead is prepared without taking ownership or saving it.
+ // Both saved neighbors are prepared without taking ownership or saving them.
  const warmClips=['prefetch/a.mp4','prefetch/b.mp4','prefetch/c.mp4'].map((name,i)=>addReviewClip(name,60+i));
  await inspect(`${F}.s3fReconnect()`);
  await inspect(`${F}.document.querySelector('#search').value='prefetch/';${F}.document.querySelector('#search').dispatchEvent(new Event('input'))`);
  await selectValue('clips',warmClips[0].id);await readyClip(warmClips[0]);
  const warmFrames=`[...${F}.document.querySelectorAll('iframe.editor-prefetch')]`;
- const prefetched=async()=>until(()=>inspect(`${F}.document.querySelector('#prefetch-status').textContent==='Next clip preloaded'`),'next clip preloaded');
+ const prefetched=async()=>until(()=>inspect(`${F}.document.querySelector('#prefetch-status').textContent==='Nearby clips ready'`),'next clip preloaded');
  warmClips[1].processing=true;await inspect(`${F}.s3fReconnect()`);await click('prefetch');await pause(1000);
- assert.equal(await inspect(`${warmFrames}.length`),0,'Processing clips are not prefetched');
+ assert.equal(await inspect(`${warmFrames}.some(frame=>frame.dataset.clip==='${warmClips[1].id}')`),false,'Processing clips are not prefetched');
  warmClips[1].processing=false;warmClips[1].queue_state='waiting';await inspect(`${F}.s3fReconnect()`);await pause(1000);
- assert.equal(await inspect(`${warmFrames}.length`),0,'Waiting jobs are not prefetched');
+ assert.equal(await inspect(`${warmFrames}.some(frame=>frame.dataset.clip==='${warmClips[1].id}')`),false,'Waiting jobs are not prefetched');
  warmClips[1].queue_state=null;const prefetchRequests=requests.length,originalRevision=states[warmClips[1].editor_session].revision;
  await inspect(`${F}.s3fReconnect()`);await prefetched();
- assert.equal(await inspect(`${warmFrames}.length`),2,'Only the next clip has two prepared editors');
+ assert.equal(await inspect(`${warmFrames}.length`),4,'Previous and next each have two prepared editors');
  assert.equal(await currentId(),warmClips[0].id,'Preloading does not navigate');
  assert.equal(await inspect('window.s3fWorkspaceFrames().length'),3,'Preloaded editors are not registered as active');
  assert.equal(states[warmClips[1].editor_session].revision,originalRevision,'Preloading never saves the next draft');
  assert.equal(requests.slice(prefetchRequests).some(r=>r.clip===warmClips[1].id&&['open','lease','review'].includes(r.action)),false,'Prefetch does not open or claim the next clip');
- await inspect(`window.warmMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion');window.warmTimeline=${warmFrames}.find(frame=>frame.dataset.kind==='timeline');true`);
+ await inspect(`window.warmMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion'&&frame.dataset.clip==='${warmClips[1].id}');window.warmTimeline=${warmFrames}.find(frame=>frame.dataset.kind==='timeline'&&frame.dataset.clip==='${warmClips[1].id}');true`);
  assert.equal(await startMedia('window.warmMotion.contentWindow'),false,'Preloaded media cannot play');
  // Filters retire the unused editors and cancel obsolete work.
  await inspect(`${F}.document.querySelector('#search').value='prefetch/c';${F}.document.querySelector('#search').dispatchEvent(new Event('input'))`);
@@ -891,9 +1238,11 @@ try{
  assert.equal(await inspect('window.warmMotion.isConnected||window.warmTimeline.isConnected'),false,'Changing filters releases preloaded frames');
  assert.equal(await inspect(`${warmFrames}.every(frame=>new URL(frame.src).searchParams.get('session')===({'motion':'${warmClips[2].editor_session}','timeline':'${warmClips[2].timeline}'})[frame.dataset.kind])`),true,'Prefetch follows the filtered next clip');
  await inspect(`${F}.document.querySelector('#search').value='prefetch/';${F}.document.querySelector('#search').dispatchEvent(new Event('input'))`);await prefetched();
- await inspect(`window.warmMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion');window.warmTimeline=${warmFrames}.find(frame=>frame.dataset.kind==='timeline');true`);
+ await inspect(`window.warmMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion'&&frame.dataset.clip==='${warmClips[1].id}');window.warmTimeline=${warmFrames}.find(frame=>frame.dataset.kind==='timeline'&&frame.dataset.clip==='${warmClips[1].id}');true`);
+ await click('motion-tab');await inspect(`${M(warmClips[0])}.scrollTo(0,320);${M(warmClips[0])}.document.querySelector('video').currentTime=.25`);
+ await until(()=>inspect(`${M(warmClips[0])}.document.querySelector('video').currentTime===.25&&!${M(warmClips[0])}.document.querySelector('video').seeking`),'seek before leaving');
  const changed=states[warmClips[1].editor_session];changed.revision++;changed.project.scripts.L0.actions[0].pos=46;
- await inspect(`${M(warmClips[0])}.edit(63)`);failSave=true;await click('next');
+ await inspect(`window.originalMotion=${M(warmClips[0])};window.originalTimeline=${T(warmClips[0])};${M(warmClips[0])}.edit(63)`);failSave=true;await click('next');
  await until(()=>inspect(`${F}.document.querySelector('#status').classList.contains('error')&&!${F}.document.querySelector('#next').disabled`),'save failure keeps prefetch');
  assert.equal(await currentId(),warmClips[0].id);assert.equal(await inspect('window.warmMotion.isConnected'),true);
  failSave=false;await click('next');await readyClip(warmClips[1]);
@@ -901,13 +1250,31 @@ try{
  assert.equal(await inspect(`${M(warmClips[1])}.s3fEditorRevision()`),changed.revision,'Promotion checks for newer saved edits');
  assert.equal(states[warmClips[0].editor_session].project.scripts.L0.actions[0].pos,63,'Next still flushes current edits');
  assert.equal(await mediaPlaying(M(warmClips[1])),false,'Promoted video stays paused');
- await prefetched();await screenshot('next-preloaded','#prefetch-status');
- await inspect(`window.warmMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion');true`);
+ await prefetched();
+ // Back/forward keeps the actual editor documents and their scroll position.
+ await inspect(`window.backMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion'&&frame.dataset.clip==='${warmClips[0].id}').contentWindow;window.backTimeline=${warmFrames}.find(frame=>frame.dataset.kind==='timeline'&&frame.dataset.clip==='${warmClips[0].id}').contentWindow;true`);
+ assert.equal(await inspect('window.backMotion===window.originalMotion&&window.backTimeline===window.originalTimeline'),true,'Leaving a clip retains its original documents');
+ await inspect(`${F}.document.querySelector('.review-card[data-direction="-1"]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}))`);await readyClip(warmClips[0]);
+ assert.equal(await inspect(`window.backMotion===${M(warmClips[0])}&&window.backTimeline===${T(warmClips[0])}`),true,'Previous reuses the editors just left');
+ assert.equal(await inspect(`${M(warmClips[0])}.document.querySelector('#value').textContent`),warmClips[0].name);
+ assert.equal(await inspect(`${M(warmClips[0])}.scrollY`),320,'Back restores this clip’s editor scroll');
+ assert.equal(await inspect(`${M(warmClips[0])}.document.querySelector('video').currentTime`),.25,'Back retains the video playhead');
+ await inspect(`${F}.document.querySelector('.review-card[data-direction="1"]').click()`);await readyClip(warmClips[1]);
+ assert.equal(await inspect(`window.warmMotion.contentWindow===${M(warmClips[1])}`),true,'Card navigation reuses the same next editor again');
+ await prefetched();
+ assert.equal(await inspect(`${F}.document.querySelectorAll('#timeline-frame>iframe,#motion-frame>iframe').length`),6,'Only the current clip and two neighbors are kept');
+ assert.equal(await inspect(`${F}.document.querySelector('.review-card[aria-current="true"]').dataset.clip`),warmClips[1].id);
+ await screenshot('review-carousel','#review-carousel');
+ await w.call('Emulation.setDeviceMetricsOverride',{width:500,height:1000,deviceScaleFactor:1,mobile:false});
+ assert.equal(await inspect(`[...${F}.document.querySelectorAll('.review-card')].every(card=>{const r=card.getBoundingClientRect();return r.width>0&&r.left>=0&&r.right<=${F}.innerWidth})`),true,'All three cards fit a narrow workspace');
+ await screenshot('review-carousel-narrow','#review-carousel',500);
+ await w.call('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+ await inspect(`window.warmMotion=${warmFrames}.find(frame=>frame.dataset.kind==='motion'&&frame.dataset.clip==='${warmClips[2].id}');true`);
  await click('ignore');await readyClip(warmClips[2]);
  assert.equal(await inspect(`window.warmMotion.contentWindow===${M(warmClips[2])}`),true,'Skip also reuses the preloaded clip');
  await selectValue('review-order','random');await prefetched();
  const preloadOrder=await reviewIds(),preloadCurrent=await currentId(),preloadNext=entries.find(e=>e.id===preloadOrder[(preloadOrder.indexOf(preloadCurrent)+1)%preloadOrder.length]);
- assert.equal(await inspect(`${warmFrames}.find(frame=>frame.dataset.kind==='motion').src.includes('${preloadNext.editor_session}')`),true,'Prefetch follows random review order');
+ assert.equal(await inspect(`${warmFrames}.some(frame=>frame.dataset.kind==='motion'&&frame.src.includes('${preloadNext.editor_session}'))`),true,'Prefetch follows random review order');
  await click('prefetch');assert.equal(await inspect(`${warmFrames}.length`),0,'Turning prefetch off releases the prepared clip');
  if(!legacyFolderAPI){
   const automatic=addReviewClip('auto-intensity/a.mp4',120),manual=addReviewClip('auto-intensity/b.mp4',121);
@@ -941,6 +1308,7 @@ try{
  // H3 mode follows reading order, including pages without rendered clips.
  await host.evaluate("app.graph._nodes[0].type='S3F_H3ProjectTimeline'");
  const h3Clips=['page2/latest.mp4','page2/older.mp4'].map((name,i)=>addReviewClip(name,150+i));
+ Object.assign(h3Clips[0],{quality:4,audio_sync:true,intensity:3,tags:['drawing']});
  for(const [i,e]of h3Clips.entries())e.h3={page_id:'page_0002',panel_id:'page_0002_panel_001',latest:i===1,main:i===0,label:`Page 2 · Panel 1 · take_${i===0?'0002':'0001'}`,page_excluded:false};
  h3Book={workspace_version:2,title:'Neutral H3 project',confidence:.15,excluded_pages:[],excluded_videos:[],pages:[{id:'page_0001',order:0,name:'1.png',videos:0,panels:0,image:'neutral.png'},{id:'page_0002',order:1,name:'2.png',videos:2,panels:1,image:'neutral.png'}],panels:[{id:'page_0002_panel_001',page_id:'page_0002',order:0,image:'neutral.png'}]};
  await inspect(`${F}.document.querySelector('#search').value='';${F}.document.querySelector('#filter').value='active';${F}.document.querySelector('#quality-filter').value='all';${F}.s3fReconnect()`);
@@ -950,7 +1318,48 @@ try{
  entries.splice(0,entries.length,...h3Clips);await inspect(`${F}.s3fReconnect()`);
  assert.equal(await inspect(`${F}.document.querySelector('#review-order-controls').hidden&&${F}.document.querySelector('.library-tabs').hidden`),true,'Project has no random or remote browser controls');
  assert.deepEqual(await reviewIds(),[h3Clips[0].id],'Chosen H3 main appears by default even when an alternate is newer');
+ assert.deepEqual(await inspect(`[...${F}.document.querySelectorAll('.h3-view')].filter(p=>!p.hidden).map(p=>p.id)`),['h3-view-review'],'Review starts without drawing or processing forms above the editors');
+ assert.equal(await inspect(`${F}.document.querySelector('#h3-review-extras').open`),false,'Notes, versions and checks do not push the manga editor down by default');
+ assert.equal(await inspect(`${F}.document.querySelector('#h3-review-extras').nextElementSibling.id`),'editors');
+ assert.equal(await inspect(`['quality','audio-sync','intensity','intensity-auto','clip-tags','folder-tools','quality-filter'].every(id=>${F}.document.getElementById(id).getClientRects().length===0)`),true,'Folder classification controls are absent from manga review');
+ assert.ok(!(await inspect(`${F}.document.querySelector('#clips').textContent`)).includes('Audio sync'),'Take labels omit library metadata');
+ assert.equal(await inspect(`${F}.document.querySelector('#approve').textContent`),'Approve & save funscript');
+ assert.ok((await inspect(`${F}.document.querySelector('#approval-hint').textContent`)).includes('latest.mp4'),'Saving identifies the selected take video');
+ await inspect(`${F}.document.dispatchEvent(new KeyboardEvent('keydown',{key:'1',altKey:true,bubbles:true}))`);
+ assert.equal(await inspect(`${F}.document.querySelector('#quality').value`),'4','Hidden folder ratings cannot be changed by a manga shortcut');
+ await inspect(`${F}.document.querySelector('#h3-review-extras').open=true;${F}.document.querySelector('#note').value='Check the hand tracking';${F}.document.querySelector('#note').dispatchEvent(new Event('input',{bubbles:true}))`);
+ await click('review');await until(()=>h3Clips[0].note==='Check the hand tracking','manga take note saved');await readyH3(h3Clips[0]);
+ assert.deepEqual([h3Clips[0].quality,h3Clips[0].audio_sync,h3Clips[0].intensity,h3Clips[0].tags],[4,true,3,['drawing']],'Saving a note preserves existing hidden metadata');
+ await inspect(`${F}.document.querySelector('#h3-review-extras').open=false`);
+ await screenshot('h3-review-focused','#h3-shell');
+ await inspect(`window.h3LayoutMotion=${M(h3Clips[0])};window.h3LayoutMotion.document.querySelector('video').play()`);
+ await click('h3-tab-drawing');
+ assert.equal(await inspect(`window.h3LayoutMotion.document.querySelector('video').paused`),true,'Leaving review pauses the hidden video');
+ await click('h3-tab-review');
+ assert.equal(await inspect(`window.h3LayoutMotion===${M(h3Clips[0])}`),true,'Switching tools retains the loaded editor');
+ const checkH3Layout=async preview=>{
+  await click('h3-tab-drawing');
+  await inspect(`${F}.document.querySelector('#h3-checks').open=true`);
+  await until(()=>inspect(`${F}.getComputedStyle(${F}.document.querySelector('.h3-check-layout')).display==='flex'`),'H3 layout stylesheet');
+  for(const width of [2000,1440,1000,700,420]){
+   await w.call('Emulation.setDeviceMetricsOverride',{width,height:1100,deviceScaleFactor:1,mobile:false});
+   const box=await inspect(`(()=>{const doc=${F}.document,layout=doc.querySelector('.h3-check-layout'),controls=layout.querySelector(':scope>div'),rect=layout.getBoundingClientRect();return {available:rect.width,controls:controls.getBoundingClientRect().width,height:rect.height,preview:!doc.querySelector('#h3-page-image').hidden,overflow:doc.documentElement.scrollWidth-${F}.innerWidth};})()`);
+   assert.equal(box.preview,preview);
+   assert.ok(box.controls>=Math.min(360,box.available)-1,`H3 controls have usable width at ${width}px: ${JSON.stringify(box)}`);
+   if(!preview){assert.ok(box.controls>=box.available-1,'Hidden page preview cannot leave the controls in a thumbnail column');if(width>=1000)assert.ok(box.height<300,'Empty preflight stays compact');}
+   assert.ok(box.overflow<=1,`H3 workspace must fit ${width}px: ${JSON.stringify(box)}`);
+   if(process.env.S3F_TEST_SCREENSHOTS&&[1440,700].includes(width)){
+    await inspect(`${F}.scrollTo(0,0)`);await pause(100);
+    fs.writeFileSync(path.join(process.env.S3F_TEST_SCREENSHOTS,`h3-layout-${preview?'page':'all'}-${width}.png`),Buffer.from((await w.call('Page.captureScreenshot')).data,'base64'));
+   }
+  }
+  await w.call('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+  await click('h3-tab-review');
+ };
+ await checkH3Layout(false);
  await selectValue('h3-page','page_0001');assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true,'Empty page cannot show the previous page’s video');
+ await checkH3Layout(true);
+ await click('h3-tab-drawing');
  await inspect(`${F}.document.querySelector('#h3-checks').open=true`);await click('h3-check-page');
  await until(()=>inspect(`${F}.document.querySelectorAll('.h3-person-box').length===1`),'still detector box');
  assert.ok(requests.some(r=>r.action==='h3-probe'&&r.page==='page_0001'));
@@ -959,6 +1368,7 @@ try{
  await click('h3-exclude');await until(()=>!h3Book.excluded_pages.length,'restore unrendered page');
  await until(()=>inspect(`!${F}.document.querySelector('#h3-page').disabled`),'page restored');
  await selectValue('h3-page','page_0002');await readyH3(h3Clips[0]);
+ await click('h3-tab-review');
  assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),false);
  await click('h3-older');assert.deepEqual(await reviewIds(),h3Clips.map(e=>e.id),'Older takes are explicitly available');
  await selectValue('clips',h3Clips[1].id);await readyH3(h3Clips[1]);
@@ -1021,6 +1431,24 @@ try{
  await click('h3-exclude');await until(()=>h3Clips.every(e=>e.status==='ignored'),'whole page excludes all takes');
  await until(()=>inspect(`${F}.document.querySelector('#bulk').disabled`),'excluded page has no bulk candidates');
  assert.equal(await inspect(`${F}.document.querySelector('#restore').disabled`),true,'Page exclusion cannot be cleared by restoring one video');
+ // A long book must not share its page-list scroll position with its panel list.
+ for(let order=2;order<30;order++)h3Book.pages.push({id:`page_${String(order+1).padStart(4,'0')}`,order,name:`${order+1}.png`,videos:0,panels:order>=28?12:0,image:'neutral.png'});
+ for(const page of ['page_0029','page_0030'])for(let order=0;order<12;order++)h3Book.panels.push({id:`${page}_panel_${String(order+1).padStart(3,'0')}`,page_id:page,order,image:'neutral.png'});
+ await inspect(`${F}.s3fReconnect()`);await until(()=>inspect(`${F}.document.querySelectorAll('#h3-pages>button').length===31`),'long H3 book');
+ const pageScroll=await inspect(`(()=>{const pages=${F}.document.querySelector('#h3-pages');pages.scrollTop=pages.scrollHeight;return pages.scrollTop})()`);
+ assert.ok(pageScroll>1000,'Page list scrolls independently inside the rail');
+ await inspect(`[...${F}.document.querySelectorAll('#h3-pages>button')].find(b=>b.title==='30.png').click()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#h3-pages').scrollTop`),pageScroll,'Selecting a page preserves the book scroll position');
+ const panelPosition=await inspect(`(()=>{const list=${F}.document.querySelector('#h3-panels'),first=list.firstElementChild;return {scroll:list.scrollTop,top:first.getBoundingClientRect().top-list.getBoundingClientRect().top,height:list.clientHeight,rootScroll:${F}.document.querySelector('#h3-project').scrollTop}})()`);
+ assert.equal(panelPosition.scroll,0);assert.ok(panelPosition.top>=0&&panelPosition.top<panelPosition.height,'The first panel is immediately visible');assert.equal(panelPosition.rootScroll,0,'Rail controls stay at the top');
+ await inspect(`${F}.document.querySelector('#h3-panels').scrollTop=9999`);
+ assert.ok(await inspect(`${F}.document.querySelector('#h3-panels').scrollTop>0`),'Panel list scrolls independently');
+ assert.equal(await inspect(`${F}.document.querySelector('#h3-pages').scrollTop`),pageScroll);
+ await inspect(`[...${F}.document.querySelectorAll('#h3-pages>button')].find(b=>b.title==='29.png').click()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#h3-panels').scrollTop`),0,'Changing pages starts the new panel list at the top');
+ await click('h3-tab-processing');
+ assert.deepEqual(await inspect(`[...${F}.document.querySelectorAll('.h3-view')].filter(p=>!p.hidden).map(p=>p.id)`),['h3-view-processing'],'Only the selected workspace view is visible');
+ await screenshot('h3-processing','#h3-shell');await selectValue('h3-page','page_0002');await click('h3-tab-review');
  await screenshot('h3-project','#h3-shell');
  await inspect(`${F}.scrollTo(0,0)`);
  const output=path.join(root,'development/folder-browser');fs.mkdirSync(output,{recursive:true});await w.call('Emulation.setDeviceMetricsOverride',{width:1400,height:900,deviceScaleFactor:1,mobile:false});fs.writeFileSync(path.join(output,'folder.png'),Buffer.from((await w.call('Page.captureScreenshot')).data,'base64'));

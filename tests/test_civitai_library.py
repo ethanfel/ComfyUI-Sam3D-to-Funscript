@@ -60,6 +60,20 @@ class CivitaiLibraryTests(unittest.TestCase):
         self.assertTrue(any(e['processed'] for e in result['items']['123']))
         self.assertEqual(before,{p:p.read_bytes() for p in before})
 
+    def test_userscript_library_discovery_is_local_and_does_not_scan_media(self):
+        other=self.root/'other';other.mkdir()
+        missing=self.folders.prepare(str(other),False)['folder'];other.rmdir()
+        damaged=self.folders.path('a'*32);damaged.write_text('{broken')
+        (damaged.parent/'not-a-library.json').write_text('{broken')
+        with patch.object(self.folders,'scan') as scan,patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
+            result=self.library.libraries()
+        by_id={row['folder']:row for row in result['libraries']}
+        self.assertEqual(set(by_id),{self.folder,missing})
+        self.assertEqual(by_id[self.folder],dict(folder=self.folder,root=str(self.videos),recursive=True,available=True))
+        self.assertFalse(by_id[missing]['available']);self.assertFalse(by_id[missing]['recursive'])
+        self.assertEqual(result['errors'][0]['folder'],'a'*32)
+        scan.assert_not_called();fetch.assert_not_called()
+
     def test_existing_id_is_reused_without_request_or_move(self):
         path=self.local('Old/Creator_civitai_123_original.mp4')
         with patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
@@ -93,6 +107,109 @@ class CivitaiLibraryTests(unittest.TestCase):
         self.assertEqual(query['sort'],['Most Collected']);self.assertEqual(query['cursor'],['prior:4']);self.assertEqual(query['type'],['video'])
         self.assertEqual(query['browsingLevel'],['31'])
         self.assertEqual([i['id'] for i in result['items']],['9','3']);self.assertEqual(result['next_cursor'],'next:9')
+
+    def test_tag_search_preserves_period_ratings_sort_and_cursor(self):
+        self.library.set_token('fixture-secret')
+        record={'id':9,'type':'video','url':REMOTE,'tags':[{'id':44,'name':'realistic'}]}
+        for period in ('Day','Week','Month'):
+            for cursor in (None,'next:9'):
+                with self.subTest(period=period,cursor=cursor),patch('sam3d_funscript.civitai_library.fetch_json',return_value={'items':[record]}) as fetch:
+                    result=self.library.browse(self.folder,{'tagId':'44','site':'civitai.com','sort':'Most Collected','period':period,'browsingLevel':1,'cursor':cursor})
+                query=parse_qs(urlsplit(fetch.call_args.args[0]).query)
+                self.assertEqual(query['tags'],['44']);self.assertEqual(query['withTags'],['true'])
+                self.assertEqual(query['type'],['video']);self.assertEqual(query['period'],[period])
+                self.assertEqual(query['sort'],['Most Collected']);self.assertEqual(query['browsingLevel'],['1'])
+                self.assertEqual(query.get('cursor'),[cursor] if cursor else None)
+                self.assertNotIn('imageId',query);self.assertEqual(fetch.call_args.args[1],'fixture-secret')
+                self.assertEqual(result['items'][0]['tags'],[{'id':'44','name':'realistic'}])
+        for bad in (True,0,-1,'1,2','../3',[],2**53):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):self.library.query({'tagId':bad})
+
+    def test_multiple_tags_are_forwarded_together_without_extra_fetches(self):
+        rows=[{'id':9,'type':'video','url':REMOTE,'tags':[{'id':44,'name':'realistic'}]},
+              {'id':3,'type':'video','url':REMOTE,'tags':[]}]
+        for cursor in (None,'month:next'):
+            with self.subTest(cursor=cursor),patch('sam3d_funscript.civitai_library.fetch_json',return_value={'items':rows,'metadata':{'nextCursor':'next:2'}}) as fetch:
+                result=self.library.browse(self.folder,{'tagIds':['44',88,'44'],'period':'Month','sort':'Most Collected','browsingLevel':1,'cursor':cursor,'username':'Creator'})
+            fetch.assert_called_once()
+            query=parse_qs(urlsplit(fetch.call_args.args[0]).query)
+            self.assertEqual(query['tags'],['44,88']);self.assertEqual(query['period'],['Month'])
+            self.assertEqual(query['sort'],['Most Collected']);self.assertEqual(query['browsingLevel'],['1'])
+            self.assertEqual(query['username'],['Creator']);self.assertEqual(query.get('cursor'),[cursor] if cursor else None)
+            self.assertEqual([item['id'] for item in result['items']],['9','3']);self.assertEqual(result['next_cursor'],'next:2')
+            self.assertTrue(result['library']['multi_tag_browsing'])
+        self.assertNotIn('tags',self.library.query({'tagIds':[]})[1])
+        self.assertEqual(self.library.query({'tagIds':['44','88'],'tagId':44})[1]['tags'],'44,88')
+        self.assertEqual(self.library.query({'tagIds':['44'],'tagId':88})[1]['tags'],'44,88')
+        for bad in (None,True,'44,88',44,{},[0],[True],['44,88'],['../3'],[2**53],[[]],list(range(1,102))):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):self.library.query({'tagIds':bad})
+
+    def test_month_tag_results_keep_order_and_cursor_when_display_tags_are_incomplete(self):
+        # The search index and withTags metadata are separate upstream sources.
+        # Missing display tags must not reject the page or trigger N extra lookups.
+        rows=[{'id':9,'tags':[{'id':44,'name':'realistic'}]},
+              {'id':3,'tags':[{'id':88,'name':'outdoors'}]},
+              {'id':7,'tags':[]},{'id':2}]
+        rows=[dict(type='video',url=REMOTE,**row) for row in rows]
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'items':rows,'metadata':{'nextCursor':'month:2'}}) as fetch:
+            result=self.library.browse(self.folder,{'tagId':'44','period':'Month','sort':'Most Collected','browsingLevel':1,'cursor':'month:previous'})
+        fetch.assert_called_once()
+        query=parse_qs(urlsplit(fetch.call_args.args[0]).query)
+        self.assertEqual(query['tags'],['44']);self.assertEqual(query['period'],['Month'])
+        self.assertEqual(query['sort'],['Most Collected']);self.assertEqual(query['browsingLevel'],['1'])
+        self.assertEqual(query['cursor'],['month:previous']);self.assertEqual(query['withTags'],['true'])
+        self.assertEqual([item['id'] for item in result['items']],['9','3','7','2'])
+        self.assertEqual(result['next_cursor'],'month:2')
+        self.assertEqual(result['items'][1]['tags'],[{'id':'88','name':'outdoors'}])
+        self.assertEqual(result['items'][2]['tags'],[]);self.assertIsNone(result['items'][3]['tags'])
+
+    def test_clip_tags_cache_reuses_browse_results_and_refreshes_explicitly(self):
+        self.local('Example_civitai_123_original.mp4');self.library.set_token('fixture-secret')
+        record={'id':123,'type':'video','url':REMOTE,'tags':[{'id':44,'name':'realistic'}]}
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'items':[record]}):self.library.browse(self.folder,{})
+        with patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
+            self.assertEqual(self.library.tags(self.folder,{'id':'123'})['tags'],[{'id':'44','name':'realistic'}])
+            fetch.assert_not_called()
+        payload={'result':{'data':{'json':[{'id':45,'name':'outdoors'},{'id':45,'name':'outdoors'},{'id':'bad','name':'invalid'},{'name':'no id'}]}}}
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value=payload) as fetch:
+            result=self.library.tags(self.folder,{'id':'123','force':True})
+            self.assertEqual(result['tags'],[{'id':'45','name':'outdoors'}]);self.assertEqual(fetch.call_args.args[1],'fixture-secret')
+        with patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
+            cached=CivitaiLibrary(self.library.root).tags(self.folder,{'id':'123'})
+            self.assertEqual(result,cached);fetch.assert_not_called()
+        self.assertEqual(self.library.catalogue(self.folder)['items']['123'][0]['civitai_metadata']['tags'],result['tags'])
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'result':{'data':{'json':[]}}}) as fetch:
+            self.assertEqual(self.library.tags(self.folder,{'id':'123','site':'civitai.com'})['tags'],[]);fetch.assert_called_once()
+        with patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
+            self.assertEqual(self.library.tags(self.folder,{'id':'123','site':'civitai.com'})['tags'],[]);fetch.assert_not_called()
+        for options in ({'id':'123','site':'example.com'},{'id':'bad'},{'id':'123','force':'yes'}):
+            with self.assertRaises(ValueError):self.library.tags(self.folder,options)
+
+    def test_tag_name_search_uses_media_tags_and_saved_key_without_scanning_clips(self):
+        self.library.set_token('fixture-secret')
+        rows=[{'id':44,'name':'realistic'},{'id':45,'name':'realistic style'},{'id':44,'name':'realistic'},
+              {'id':'bad','name':'invalid'},{'id':46,'name':'bad\nname'}]
+        for wrapper in ({'json':{'items':rows}},{'items':rows}):
+            with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'result':{'data':wrapper}}) as fetch,patch.object(self.folders,'scan') as scan:
+                result=self.library.search_tags(self.folder,{'query':'  ReAlIsTiC  ','site':'civitai.com','browsingLevel':1})
+            self.assertEqual(result,{'query':'realistic','site':'civitai.com','tags':[{'id':'44','name':'realistic'},{'id':'45','name':'realistic style'}]})
+            url,token=fetch.call_args.args;self.assertEqual(token,'fixture-secret')
+            self.assertEqual(urlsplit(url).hostname,'civitai.com');self.assertEqual(urlsplit(url).path,'/api/trpc/tag.getAll')
+            params=json.loads(parse_qs(urlsplit(url).query)['input'][0])['json']
+            self.assertEqual(params,{'query':'realistic','entityType':['Image'],'limit':20,'page':1,'nsfwLevel':1})
+            scan.assert_not_called()
+
+    def test_tag_name_search_empty_errors_and_validation(self):
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'result':{'data':{'json':{'items':[]}}}}):
+            self.assertEqual(self.library.search_tags(self.folder,{'query':'no match'})['tags'],[])
+        for payload in ({'error':{}},{'result':{'data':None}},{'result':{'data':{'json':{'items':'bad'}}}}):
+            with patch('sam3d_funscript.civitai_library.fetch_json',return_value=payload),self.assertRaisesRegex(ValueError,'suggestions'):
+                self.library.search_tags(self.folder,{'query':'realistic'})
+        for options in ({'query':[]},{'query':''},{'query':'   '},{'query':'x'*121},{'query':'bad\ntag'},
+                        {'query':'realistic','site':'example.com'},{'query':'realistic','browsingLevel':True},{'query':'realistic','browsingLevel':32}):
+            with patch('sam3d_funscript.civitai_library.fetch_json') as fetch,self.assertRaises(ValueError):
+                self.library.search_tags(self.folder,options)
+            fetch.assert_not_called()
 
     def test_selected_ratings_and_saved_key_are_sent_on_every_page(self):
         self.library.set_token('fixture-secret')
@@ -219,6 +336,8 @@ class CivitaiLibraryTests(unittest.TestCase):
         current=result['listing']['entries'][0];self.assertEqual(current['id'],entry['id']);self.assertFalse(current['civitai_temporary']);self.assertEqual(current['quality'],4)
         self.assertEqual(current['note'],'Keep this version');self.assertEqual(current['status'],'approved')
         final=self.videos/current['name'];self.assertEqual(final.read_bytes(),self.fixture.read_bytes())
+        project_path=Path(self.folders.plans.read(entry['timeline'])['project_path'])
+        self.assertEqual(json.loads(project_path.with_name('source.json').read_text())['path'],str(final))
         self.assertEqual(json.loads(final.with_suffix('.funscript').read_text()),editor['project']['scripts']['L0'])
         reopened=FolderStore(self.library.root);reopened.open(self.folder,entry['id'])
         saved=reopened.editors.read(entry['editor_session'])
@@ -231,6 +350,150 @@ class CivitaiLibraryTests(unittest.TestCase):
         with self.assertRaises(PlanConflict):self.review.approve(self.folder,entry['id'],'Dance',editor['revision'])
         self.assertEqual(target.read_bytes(),before);self.assertTrue((self.videos/entry['name']).exists())
         self.assertEqual(self.folders.editors.read(entry['editor_session']),editor)
+
+    def test_card_category_moves_only_chosen_copy_with_scripts_draft_and_review(self):
+        from sam3d_funscript.folder_queue import FolderQueue
+        first=self.local('Old/Creator_civitai_123_original.mp4')
+        second=self.local('Other/Creator_civitai_123_original.mp4')
+        entry=next(row for row in self.library.catalogue(self.folder)['items']['123'] if row['category']=='Old')
+        editor=self.edit(entry)
+        self.folders.review(self.folder,entry['id'],5,'Keep review',True,4,tags=['example'])
+        self.folders.approve(self.folder,entry['id'],editor['revision'])
+        # Keep a newer draft distinct from the exported scripts.
+        editor=self.folders.editors.read(entry['editor_session'])
+        editor['project']['scripts']['L0']['actions'][0]['pos']=23
+        editor=self.folders.editors.save(entry['editor_session'],editor['project'],editor['revision'])
+        original={p.name:p.read_bytes() for p in [first,*first.parent.glob('*.funscript')]}
+        queue=FolderQueue(self.library.root)
+        queue.change(self.folder,'add',{'items':[{'id':'123','clip':entry['id'],'category':'Old'}]})
+        with patch('sam3d_funscript.civitai_review.shutil.copyfileobj') as copy:
+            result=self.review.categorize(self.folder,'123',entry['id'],'New/Nested')
+            copy.assert_not_called()  # Same-filesystem category changes do not recopy video bytes.
+        current=next(row for row in result['listing']['entries'] if row['id']==entry['id'])
+        self.assertEqual((current['status'],current['quality'],current['note'],current['audio_sync'],current['tags']),('approved',5,'Keep review',True,['example']))
+        self.assertEqual(current['name'],'New/Nested/'+first.name)
+        self.assertFalse(first.exists());self.assertTrue(second.exists())
+        for name,data in original.items():self.assertEqual((self.videos/'New/Nested'/name).read_bytes(),data)
+        self.assertEqual(queue.read(self.folder)['items'][0]['category'],'New/Nested')
+        self.folders.open(self.folder,entry['id'])
+        saved=self.folders.editors.read(entry['editor_session'])
+        self.assertEqual(saved['project']['scripts'],editor['project']['scripts'])
+        self.assertEqual(saved['project']['metadata']['source']['path'],str(self.videos/current['name']))
+        self.assertGreater(len(self.folders.versions(self.folder,entry['id'])),0)
+
+    def test_card_category_sets_waiting_destination_and_temporary_hint_without_approval(self):
+        from sam3d_funscript.folder_queue import FolderQueue
+        queue=FolderQueue(self.library.root)
+        queue.change(self.folder,'add',{'items':[{'id':'123','category':'Old'}]})
+        self.review.categorize(self.folder,'123',None,'New')
+        self.assertEqual(queue.read(self.folder)['items'][0]['category'],'New')
+        entry=self.download(category='New')['entry'];editor=self.edit(entry)
+        before=(self.videos/entry['name']).read_bytes()
+        result=self.review.categorize(self.folder,'123',entry['id'],'Final')
+        current=result['listing']['entries'][0]
+        self.assertFalse(result['relocated']);self.assertTrue(current['civitai_temporary'])
+        self.assertEqual((current['name'],current['category_hint'],current['status']),(entry['name'],'Final','pending'))
+        self.assertEqual((self.videos/entry['name']).read_bytes(),before)
+        self.assertEqual(self.folders.editors.read(entry['editor_session']),editor)
+        self.assertEqual(queue.read(self.folder)['items'][0]['category'],'Final')
+        state=self.folders.read(self.folder);state['processing_queue']['items'][0]['state']='processing';self.folders.write(state)
+        with self.assertRaisesRegex(PlanConflict,'processing'):
+            self.review.categorize(self.folder,'123',entry['id'],'Blocked')
+        self.assertEqual(self.folders.read(self.folder)['civitai'][entry['id']]['category'],'Final')
+
+    def test_card_category_unopened_clip_and_cross_device_fallback(self):
+        path=self.local('Old/Creator_civitai_123_original.mp4')
+        entry=self.library.catalogue(self.folder)['items']['123'][0]
+        with patch('sam3d_funscript.civitai_review.os.link',side_effect=OSError(errno.EXDEV,'Other device')):
+            result=self.review.categorize(self.folder,'123',entry['id'],'New')
+        self.assertTrue(result['relocated']);self.assertFalse(path.exists())
+        self.assertEqual((self.videos/'New'/path.name).read_bytes(),self.fixture.read_bytes())
+        self.assertIsNone(self.folders.editors.read(entry['editor_session']))
+        self.folders.open(self.folder,entry['id'])
+
+    def test_card_category_conflicts_and_failed_commit_keep_original(self):
+        from sam3d_funscript.folder_store import ACTIVE, REVIEW_LEASES
+        import time
+        path=self.local('Old/Creator_civitai_123_original.mp4')
+        entry=self.library.catalogue(self.folder)['items']['123'][0];editor=self.edit(entry)
+        for invalid in ('../escape','/absolute',''):
+            with self.assertRaises(ValueError):self.review.categorize(self.folder,'123',entry['id'],invalid)
+        with self.assertRaises(PlanConflict):self.review.categorize(self.folder,'456',entry['id'],'New')
+        collision=self.local('New/'+path.name)
+        with self.assertRaises(PlanConflict):self.review.categorize(self.folder,'123',entry['id'],'New')
+        collision.unlink()
+        collision.with_suffix('.roll.funscript').write_text('Existing destination script')
+        with self.assertRaises(PlanConflict):self.review.categorize(self.folder,'123',entry['id'],'New')
+        collision.with_suffix('.roll.funscript').unlink()
+        with patch.dict(ACTIVE,{entry['timeline']:-1}),self.assertRaisesRegex(PlanConflict,'processing'):
+            self.review.categorize(self.folder,'123',entry['id'],'New')
+        with patch.dict(REVIEW_LEASES,{(self.folder,'other-client'):(entry['id'],time.monotonic()+30)}),self.assertRaisesRegex(PlanConflict,'another review'):
+            self.review.categorize(self.folder,'123',entry['id'],'New')
+        original=self.folders.path(self.folder).read_bytes()
+        with patch.object(self.folders,'write',side_effect=OSError('Commit failed')),self.assertRaisesRegex(OSError,'Commit failed'):
+            self.review.categorize(self.folder,'123',entry['id'],'New')
+        self.assertEqual(self.folders.path(self.folder).read_bytes(),original)
+        self.assertEqual(self.folders.editors.read(entry['editor_session']),editor)
+        self.assertTrue(path.exists());self.assertEqual(list((self.videos/'New').iterdir()),[])
+        self.folders.path(self.folder).unlink()
+        self.assertEqual(self.folders.read(self.folder),json.loads(original),'Recovery cannot resurrect an abandoned category move')
+
+    def test_approval_journal_stays_small_for_large_drafts_and_backups_are_removed(self):
+        entry=self.download()['entry'];editor=self.edit(entry)
+        editor['project']['metadata']['neutral_padding']='x'*(2*1024*1024)
+        editor=self.folders.editors.save(entry['editor_session'],editor['project'],editor['revision'])
+        from sam3d_funscript.reference import atomic_json
+        sizes=[];backup_bytes=[]
+        def observe(path,value):
+            atomic_json(path,value)
+            if path==self.review.journal_path(self.folder):
+                sizes.append(path.stat().st_size)
+                backup_bytes.append(sum(Path(p).stat().st_size for p in value['state_backups'].values()))
+                self.assertNotIn('states',value)
+        with patch('sam3d_funscript.civitai_review.atomic_json',side_effect=observe):
+            self.review.approve(self.folder,entry['id'],'Final',editor['revision'])
+        self.assertGreater(len(sizes),6)
+        self.assertLess(max(sizes),16*1024)
+        self.assertGreater(min(backup_bytes),2*1024*1024)
+        self.assertEqual(list(self.review.journal_path(self.folder).parent.glob('*.backup')),[])
+
+    def test_legacy_embedded_state_journal_still_recovers(self):
+        entry=self.download()['entry'];editor=self.edit(entry)
+        path=self.review.journal_path(self.folder);path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(json.dumps({'committed':False,'old_files':[],'new_files':[],
+                                  'states':{str(self.folders.editors.path(entry['editor_session'])):editor}}))
+        self.review.recover(self.folder)
+        self.assertEqual(self.folders.editors.read(entry['editor_session']),editor)
+        self.assertFalse(path.exists())
+
+    def test_category_failure_after_folder_save_rolls_back_recovery_copy_too(self):
+        path=self.local('Old/Creator_civitai_123_original.mp4')
+        entry=self.library.catalogue(self.folder)['items']['123'][0];self.edit(entry)
+        before=self.folders.read(self.folder);write=self.folders.write
+        def fail_after_write(state):
+            write(state)
+            if state.get('civitai',{}).get(entry['id'],{}).get('category')=='New':
+                raise OSError('Simulated failure after folder commit')
+        with patch.object(self.folders,'write',side_effect=fail_after_write),self.assertRaisesRegex(OSError,'after folder commit'):
+            self.review.categorize(self.folder,'123',entry['id'],'New')
+        self.assertTrue(path.exists())
+        self.folders.path(self.folder).unlink()
+        self.assertEqual(self.folders.read(self.folder),before)
+
+    def test_relocation_failure_after_rewriting_editor_restores_original_bytes(self):
+        entry=self.download()['entry'];editor=self.edit(entry)
+        original=self.folders.editors.path(entry['editor_session']).read_bytes()
+        write=self.folders.write
+        def fail_commit(state):
+            if state.get('civitai',{}).get(entry['id'],{}).get('temporary') is False:
+                raise OSError('Interrupted folder commit')
+            return write(state)
+        with patch.object(self.folders,'write',side_effect=fail_commit),self.assertRaisesRegex(OSError,'Interrupted'):
+            self.review.approve(self.folder,entry['id'],'Final',editor['revision'])
+        self.assertEqual(self.folders.editors.path(entry['editor_session']).read_bytes(),original)
+        self.assertTrue((self.videos/entry['name']).is_file())
+        self.assertEqual(list((self.videos/'Final').iterdir()),[])
+        self.assertFalse(self.review.journal_path(self.folder).exists())
 
     def test_approval_failure_recovers_staged_clip_and_leaves_no_partial_library_files(self):
         entry=self.download()['entry'];editor=self.edit(entry)

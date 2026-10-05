@@ -52,6 +52,34 @@ class TagTests(unittest.TestCase):
 
 
 class FolderTagTests(unittest.TestCase):
+    def test_generated_clips_join_existing_tagger_and_cached_tags_are_reused(self):
+        a,b=self.listing['entries'][:2];jobs=TagJobs(self.store.root)
+        with patch('sam3d_funscript.tag_jobs.threading.Thread') as thread:
+            job=jobs.start(self.folder,[a['id']],'local')
+            jobs.enqueue(self.folder,b['id']);jobs.enqueue(self.folder,b['id'])
+            self.assertEqual(thread.call_count,1)
+            self.assertEqual(self.store.read(self.folder)['auto_tag_pending'],[b['id']])
+            with patch('sam3d_funscript.tag_jobs.ImageTagger'),patch('sam3d_funscript.tag_jobs.local_tags',return_value=['woman']):
+                jobs.run(self.folder,[a],job)
+                self.assertEqual(thread.call_count,2)
+                folder,entries,next_job=thread.call_args.kwargs['args']
+                self.assertEqual([e['id'] for e in entries],[b['id']])
+                jobs.run(folder,entries,next_job)
+            self.assertEqual(self.store.entry(self.folder,b['id'])[0]['auto_tags'],'complete')
+            jobs.enqueue(self.folder,b['id']);self.assertEqual(thread.call_count,2)
+            self.assertEqual(self.store.entry(self.folder,b['id'])[0]['tags'],['woman'])
+
+    def test_automatic_tagging_resumes_after_restart_but_respects_stop(self):
+        entry=self.listing['entries'][0];jobs=TagJobs(self.store.root)
+        with patch('sam3d_funscript.tag_jobs.threading.Thread') as thread:
+            jobs.enqueue(self.folder,entry['id'])
+            RUNNING.discard((str(self.store.root),self.folder))
+            jobs.read(self.folder)
+            self.assertEqual(thread.call_count,2,'A pending automatic clip resumes after restart')
+            jobs.stop(self.folder);RUNNING.discard((str(self.store.root),self.folder))
+            jobs.read(self.folder)
+            self.assertEqual(thread.call_count,2,'An explicit stop must not resume automatically')
+
     def setUp(self):
         test_folder_store.FolderStoreTests.setUp(self)
         self.addCleanup(lambda: RUNNING.discard((str(self.store.root), self.folder)))

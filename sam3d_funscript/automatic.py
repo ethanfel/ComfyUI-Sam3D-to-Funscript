@@ -8,12 +8,14 @@ import math
 import tempfile
 
 import numpy as np
+import torch
 
 from .reference import atomic_json, digest
 from .video import fingerprint, video_frames
+from .candidate_quality import curve_features, motion_quality, candidate_score, VERSION as CANDIDATE_VERSION
 
 VERSION = 1
-AUTO_ANCHORS = ('mouth', 'pelvis', 'left_hand', 'right_hand')
+AUTO_ANCHORS = ('mouth', 'pelvis', 'chest', 'left_hand', 'right_hand')
 
 
 def prepare_mask_references(info, plan):
@@ -111,9 +113,9 @@ class PersonDetector:
             raise ValueError('The automatic detector has no person class.')
 
     def __call__(self, rgb):
-        # CPU execution leaves ComfyUI's managed GPU models and memory intact.
+        # A device object avoids Ultralytics hiding all GPUs in the process environment.
         result = self.model.predict(rgb[..., ::-1].copy(), classes=self.classes, conf=self.confidence,
-                                    imgsz=640, device='cpu', verbose=False, save=False,
+                                    imgsz=640, device=torch.device('cpu'), verbose=False, save=False,
                                     save_txt=False, project=self.workspace.name, name='people', exist_ok=True)[0]
         height, width = rgb.shape[:2]
         return [{'box': (box / [width, height, width, height]).tolist(), 'confidence': float(conf)}
@@ -259,7 +261,7 @@ def prepare_automatic(info, plan, cuts, root, *, replace_default=False, people_m
         region = {'id': 'auto_'+digest([info['source_id'], start, end]), 'name': clip_name or f'Scene {shot}',
                   'start_ms': start, 'end_ms': end, 'enabled': enabled, 'anchor': 'pelvis', 'person': 0,
                   'rois': [p['roi'] for p in people] or [[0, 0, 1, 1]], 'isolate_subject': True, 'smoothing_ms': 30,
-                  'additional_anchors': ['mouth', 'left_hand', 'right_hand'],
+                  'additional_anchors': [anchor for anchor in AUTO_ANCHORS if anchor!='pelvis'],
                   'candidate_people': list(range(len(people))) or [0],
                   'automatic': {'version': VERSION, 'suggest': True, 'people': people, 'review': review, 'samples': len(samples)}}
         output['tracking'].append(region)
@@ -272,23 +274,21 @@ def candidate_review(sequence, region, person, anchor, project):
     pixels = sequence.pixels[:, person, anchor_indices(anchor)].mean(axis=1)
     height, width = sequence.metadata['image_size']
     x, y, w, h = region['rois'][person]
-    valid = sequence.valid[:, person] & np.isfinite(pixels).all(axis=1)
+    valid = sequence.valid[:, person] & np.asarray(project['valid'], bool) & np.isfinite(pixels).all(axis=1)
     inside = valid & (pixels[:, 0] >= x*width) & (pixels[:, 0] <= (x+w)*width) & (pixels[:, 1] >= y*height) & (pixels[:, 1] <= (y+h)*height)
     coverage = float(inside.mean()); reasons = list(region['automatic']['review'])
     if coverage < .8: reasons.append('Anchor leaves the crop or has missing samples')
-    source = np.asarray(project['processed'], dtype=float)[:, :3]
-    steps = np.linalg.norm(np.diff(source, axis=0), axis=1); steps = steps[np.isfinite(steps)]
-    jumps = float(np.mean(steps > max(.1, np.median(steps)*8))) if len(steps) else 1.
+    max_gap = project['config']['max_gap_ms']
+    jumps, variation = motion_quality(project['processed'], sequence.times_ms, valid, sequence.segments, max_gap)
     if jumps > .03: reasons.append('Abrupt pose changes')
     actions = project['scripts']['L0']['actions']; movement = np.ptp([a['pos'] for a in actions])
     if movement < 8: reasons.append('Very little usable movement')
     detector = region['automatic']['people']
     confidence = detector[person]['coverage'] if person < len(detector) else 1.
-    lag = min(max(1, round(200/max(1, np.median(np.diff(sequence.times_ms))))), max(1, len(source)-1))
-    displacements = source[lag:]-source[:-lag]
-    displacements = displacements[np.isfinite(displacements).all(axis=1)]
-    variation = float(np.linalg.norm(np.std(displacements, axis=0))) if len(displacements) else 0.
-    # This is an inspectability heuristic, not contact/visibility confidence.
-    score = max(0., coverage*.55 + confidence*.2 + min(1., variation/.04)*.15 + min(1., movement/40)*.1 - jumps*2)
-    return {'score': round(score, 4), 'review': list(dict.fromkeys(reasons)), 'inside_fraction': coverage,
+    reliability = max(0., coverage*.55 + confidence*.2 + min(1., variation/.04)*.15 + min(1., movement/40)*.1 - jumps*2)
+    features = curve_features(actions, sequence.times_ms, valid, sequence.segments, max_gap)
+    score = candidate_score(reliability, features, coverage, jumps)
+    return {'score': score, 'score_version': CANDIDATE_VERSION, 'curve_features': features,
+            'tracking_score': round(reliability, 4), 'jump_fraction': jumps,
+            'review': list(dict.fromkeys(reasons)), 'inside_fraction': coverage,
             'person': person, 'anchor': anchor, 'suggested': False}

@@ -30,6 +30,18 @@ class CivitaiMetadataTests(unittest.TestCase):
             result = self.store.start(self.folder, identifiers, 'civitai.red', 'test-secret', force)
         return result, thread.call_args.kwargs['args'] if thread.called else None
 
+    def test_tag_names_keep_remote_ids_without_completing_creator_recovery(self):
+        self.store.save_tags('123','civitai.red',[{'id':'44','name':'realistic'}])
+        result,args=self.start(['123'])
+        self.assertEqual(result['total'],1,'Tags alone do not mean creator metadata is complete')
+        RUNNING.clear()
+        self.store.save([CivitaiLibrary.record(raw(123), 'civitai.red')])
+        public=public_fields(self.store.read()['123'])
+        self.assertEqual(public['civitai_metadata']['tags'],[{'id':'44','name':'realistic'}])
+        record=CivitaiLibrary.record(raw(123,tags=[{'id':44,'name':' realistic '},{'id':0,'name':'invalid'},{'id':45,'name':'bad\nname'},{'id':46,'name':'<tag>'}]),'civitai.red')
+        self.assertEqual(record['tags'],[{'id':'44','name':'realistic'},{'id':'46','name':'<tag>'}])
+        self.assertEqual(record['metadata']['tags_site'],'civitai.red')
+
     def test_allowlisted_fields_persist_without_media_links_or_secrets(self):
         record = CivitaiLibrary.record(raw(123, width=640, height=960, createdAt='2026-09-01T00:00:00Z',
             baseModel='Test model', modelVersionIds=[3, '4', None, '../bad', 3], nsfwLevel=1,

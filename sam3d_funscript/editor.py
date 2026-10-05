@@ -88,6 +88,20 @@ def validate(project):
         if track['source'] not in sources or track['axis'] not in AXES:
             raise ValueError('Invalid track source or axis')
         validate_actions(track['script']['actions'])
+        if 'curve_actions' in track:
+            # Editable source positions may exceed the output rails. Playback
+            # and exports continue to use the validated bounded script above.
+            curve = track['curve_actions']
+            if not isinstance(curve, list) or not curve:
+                raise ValueError('Source curve needs actions')
+            last = -1
+            for point in curve:
+                if (not isinstance(point, dict) or set(point) != {'at', 'pos'}
+                        or type(point['at']) is not int or type(point['pos']) is not int
+                        or not last < point['at'] <= 9007199254740991
+                        or abs(point['pos']) > 9007199254740991):
+                    raise ValueError('Source curve needs increasing integer times and finite integer positions')
+                last = point['at']
     return project
 
 
@@ -247,6 +261,7 @@ def merge_projects(previous, incoming, *, preserve_main=False):
             track.pop('metrics', None)
             track.pop('edited', None)
             track.pop('patterns', None)
+            track.pop('curve_actions', None)
     for track in new['timeline']['tracks']:
         source = next(s for s in new['timeline']['sources'] if s['id'] == track['source'])
         if source.get('input', source['id']) in old_inputs:

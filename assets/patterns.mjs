@@ -37,7 +37,7 @@ const TAU = 2 * Math.PI, clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const ease = u => u * u * (3 - 2 * u);
 const wrap = p => ((p + Math.PI) % TAU + TAU) % TAU - Math.PI;
 function range(actions, start, end) {
-    validateReference({actions});
+    validateReference({actions},{unbounded:true});
     if (![start, end].every(Number.isFinite) || start < 0 || end <= start) throw new Error("Select a nonempty time range.");
     start = roundEven(start); end = roundEven(end);
     if (end <= start) throw new Error("Select at least one millisecond.");
@@ -67,7 +67,7 @@ function join(a, b, ma, mb, u) {
     if (norm > 3) {ma *= 3 / norm; mb *= 3 / norm;}
     return hermite(a, b, ma, mb, u);
 }
-function replace(actions, start, end, value, joinMs, stepMs, protectedTimes=[]) {
+function replace(actions, start, end, value, joinMs, stepMs, protectedTimes=[], unbounded=false) {
     number(joinMs, "Join duration (ms)", 0, 60000); number(stepMs, "Point spacing (ms)", 1, 1000);
     const width = Math.min(joinMs, (end - start) / 2);
     const count = Math.ceil((end - start) / stepMs);
@@ -83,7 +83,7 @@ function replace(actions, start, end, value, joinMs, stepMs, protectedTimes=[]) 
     };
     const times = new Set([start, end, roundEven(start + width), roundEven(end - width)]);
     for (let i = 1; i < count; i++) times.add(roundEven(start + i * (end-start) / count));
-    const inside = [...times].sort((a,b)=>a-b).map(t => ({at:t, pos:roundEven(clamp(at(t),0,100))}));
+    const inside = [...times].sort((a,b)=>a-b).map(t => ({at:t, pos:roundEven(unbounded?at(t):clamp(at(t),0,100))}));
     const before=actions.filter(p=>p.at<start),after=actions.filter(p=>p.at>end);
     // With blending disabled, the pattern owns both boundary values. Put the
     // return to surrounding motion immediately outside, instead of letting a
@@ -92,7 +92,7 @@ function replace(actions, start, end, value, joinMs, stepMs, protectedTimes=[]) 
         if(before.length&&before.at(-1).at<start-1)before.push({at:start-1,pos:roundEven(evaluate(actions,start-1))});
         if(after.length&&after[0].at>end+1)after.unshift({at:end+1,pos:roundEven(evaluate(actions,end+1))});
     }
-    const cleaned=reduceActions([...before,...inside,...after],{start,end,protectedTimes:[...protectedTimes,start+width,end-width]}).actions;
+    const cleaned=reduceActions([...before,...inside,...after],{start,end,protectedTimes:[...protectedTimes,start+width,end-width],unbounded}).actions;
     return {actions:cleaned,inside:cleaned.filter(p=>p.at>=start&&p.at<=end)};
 }
 function random(seed, index) {
@@ -139,11 +139,11 @@ export function generatePattern(actions, start, end, options = {}) {
         const fade=Math.min(1,fadeInMs?t/fadeInMs:1,fadeOutMs?(duration-t)/fadeOutMs:1);
         const pos=center+(reverse?-1:1)*amplitude*v*clamp(fade,0,1);
         samples++; if(pos<0||pos>100)clipped++;
-        return clamp(pos,0,100);
+        return options.unbounded?pos:clamp(pos,0,100);
     };
-    const result=replace(actions,start,end,value,joinMs,spacing,options.protectedTimes);
+    const result=replace(actions,start,end,value,joinMs,spacing,options.protectedTimes,!!options.unbounded);
     const edges=joinMs?`${Math.min(joinMs,duration/2)} ms blends inside selection edges`:"full selection · no edge blend";
-    return {...result, summary:`${shape} · ${(cycleMs/1000).toFixed(3)} s cycle control · ${edges} · ${result.inside.length} points${clipped?` · ${(clipped/samples*100).toFixed(1)}% of samples clipped; reduce amplitude or move center`:""}`};
+    return {...result, summary:`${shape} · ${(cycleMs/1000).toFixed(3)} s cycle control · ${edges} · ${result.inside.length} points${clipped?` · ${(clipped/samples*100).toFixed(1)}% of samples ${options.unbounded?'beyond output limits; source detail retained':'clipped; reduce amplitude or move center'}`:""}`};
 }
 
 // Save only the replaced interval, including the possible one-ms cut guards.
@@ -168,7 +168,7 @@ export function removePattern(actions, patterns, id) {
     const selected=patterns.find(p=>p.id===id);
     const restored=[...actions.filter(p=>p.at<selected.start-1||p.at>selected.end+1),...selected.before]
         .map(p=>({...p})).sort((a,b)=>a.at-b.at);
-    validateReference({actions:restored});
+    validateReference({actions:restored},{unbounded:true});
     return {actions:restored,patterns:patterns.filter(p=>p.id!==id),name:selected.name};
 }
 
@@ -302,9 +302,9 @@ export function continuePattern(actions, start, end, options = {}) {
             const p=wrap(left.phase[k]-(k+1)*left.phase[0]), q=wrap(right.phase[k]-(k+1)*right.phase[0]);
             v+=amplitude*Math.sin((k+1)*phase+p+wrap(q-p)*weight);
         }
-        return clamp(v,0,100);
+        return options.unbounded?v:clamp(v,0,100);
     };
-    const result=replace(actions,start,end,value,joinMs,Math.min(stepMs,left.period/64,right.period/64),options.protectedTimes);
+    const result=replace(actions,start,end,value,joinMs,Math.min(stepMs,left.period/64,right.period/64),options.protectedTimes,!!options.unbounded);
     return {...result, summary:`Continued ${found.join(" · ")}. Synthesized motion; review the join.`, periods:found,
         context:contexts,quality:Math.min(left.quality,right.quality)};
 }

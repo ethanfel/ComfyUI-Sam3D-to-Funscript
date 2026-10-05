@@ -46,9 +46,55 @@ class TagJobs:
     def __init__(self, root):
         self.store = FolderStore(root)
 
+    def enqueue(self, folder, clip):
+        """Append new drafts without interrupting an existing tagging pass."""
+        with LOCK:
+            entry,_=self.store.entry(folder,clip)
+            if entry['status']=='ignored' or entry.get('civitai_set_aside'):return
+            state=self.store.read(folder)
+            settings={key:state.get('tag_job',{}).get(key,default) for key,default in
+                dict(source='both',frames=1,threshold=.35,site='civitai.red').items()}
+            decision=state['decisions'].setdefault(clip,{})
+            if not needed_sources(decision,entry,settings):
+                decision['auto_tags']='complete';self.store.write(state);return
+            pending=state.setdefault('auto_tag_pending',[])
+            if clip not in pending:pending.append(clip)
+            decision['auto_tags']='pending';self.store.write(state)
+        self._drain_pending(folder)
+
+    def _drain_pending(self, folder):
+        with LOCK:
+            if (str(self.store.root),folder) in RUNNING:return
+            state=self.store.read(folder);pending=state.get('auto_tag_pending',[])
+            if not pending:return
+            state['auto_tag_pending']=pending[1000:];pending=pending[:1000];self.store.write(state)
+            settings={key:state.get('tag_job',{}).get(key,default) for key,default in
+                dict(source='both',frames=1,threshold=.35,site='civitai.red').items()}
+            # One moved/deleted clip must not block the remaining queue.
+            clips=[]
+            for clip in pending:
+                try:
+                    entry,_=self.store.entry(folder,clip)
+                    if entry['status']!='ignored' and not entry.get('civitai_set_aside'):clips.append(clip)
+                except (ValueError,OSError,PlanConflict):continue
+            if not clips:return
+            try:self.start(folder,clips,**settings)
+            except Exception as error:
+                state=self.store.read(folder)
+                for clip in clips:state['decisions'].setdefault(clip,{}).update(auto_tags='error',auto_tags_error=str(error)[:300])
+                self.store.write(state)
+
     def read(self, folder):
         with LOCK:
-            job = copy.deepcopy(self.store.read(folder).get('tag_job', {'stage': 'idle', 'completed': 0, 'total': 0, 'errors': []}))
+            state=self.store.read(folder)
+            job = copy.deepcopy(state.get('tag_job', {'stage': 'idle', 'completed': 0, 'total': 0, 'errors': []}))
+            if (str(self.store.root),folder) not in RUNNING and job['stage'] not in ('stopped','stopping'):
+                pending=state.setdefault('auto_tag_pending',[])
+                for clip in job.get('clip_ids',[]):
+                    if state['decisions'].get(clip,{}).get('auto_tags')=='pending' and clip not in pending:pending.append(clip)
+                if pending:
+                    self.store.write(state);self._drain_pending(folder)
+                    job=copy.deepcopy(self.store.read(folder)['tag_job'])
             if job['stage'] in ('running', 'stopping') and (str(self.store.root), folder) not in RUNNING:
                 job['stage'] = 'interrupted'
             return {**job, 'incremental': True}
@@ -70,7 +116,12 @@ class TagJobs:
                        started_at=datetime.now(timezone.utc).isoformat())
             state = self.store.read(folder)
             entries = [entry for entry in entries if needed_sources(state['decisions'].get(entry['id'], {}), entry, job)]
+            needed_ids={entry['id'] for entry in entries}
+            for clip in clip_ids:
+                if clip not in needed_ids and state['decisions'].get(clip,{}).get('auto_tags')=='pending':
+                    state['decisions'][clip]['auto_tags']='complete'
             job['total'] = len(entries)
+            job['clip_ids'] = [entry['id'] for entry in entries]
             job['skipped'] = job['selected'] - job['total']
             if not entries:
                 job['stage'] = 'complete'
@@ -142,8 +193,17 @@ class TagJobs:
                         if 'local' in suggestions:
                             analysis.update(model=MODEL, revision=MODEL_REVISION, frames=job['frames'], threshold=job['threshold'])
                         analysis['updated'] = datetime.now(timezone.utc).isoformat()
+                        if decision.get('auto_tags'):
+                            remaining=needed_sources(decision,entry,{**job,'force':False})
+                            decision['auto_tags']='error' if remaining else 'complete'
+                            decision['auto_tags_error']=' · '.join(e['error'] for e in job['errors'] if e['name']==entry['name'])[:300] if remaining else ''
                         self.store.write(state)
-                except Exception as error: job['errors'].append(dict(name=entry['name'], error=str(error)))
+                except Exception as error:
+                    job['errors'].append(dict(name=entry['name'], error=str(error)))
+                    with LOCK:
+                        state=self.store.read(folder)
+                        if state['decisions'].get(entry['id'],{}).get('auto_tags'):
+                            state['decisions'][entry['id']].update(auto_tags='error',auto_tags_error=str(error)[:300]);self.store.write(state)
                 job['completed'] += 1
             job['stage'] = 'stopped' if job['stage'] == 'stopping' else 'complete'
         except Exception as error:
@@ -153,3 +213,4 @@ class TagJobs:
             with LOCK:
                 try: publish()
                 finally: RUNNING.discard((str(self.store.root), folder))
+            if job['stage']!='stopped':self._drain_pending(folder)

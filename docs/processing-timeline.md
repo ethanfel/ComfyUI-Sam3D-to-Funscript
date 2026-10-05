@@ -5,6 +5,11 @@ result in Motion Studio. It accepts a core `VIDEO`, keeps the source video's clo
 and provides separate **Tracking** and **Stabilization** lanes. A region can use a
 different set of anchors without requiring a separate copy of the entire video workflow.
 
+For cropped subjects, drawings or objects that SAM3D cannot reconstruct, choose
+**Region settings → Tracking → Image motion**. It generates a curve directly from
+a marked point or region, with an optional motion reference. See
+[Image motion](image-motion.md) for measurements, tracker tests and limitations.
+
 Open [01 · Single video](../workflows/01_single_video.json) in ComfyUI.
 The example connects:
 
@@ -138,15 +143,19 @@ there are none, then finds people inside each scene. **All detected people** is
 the default; **Most prominent person** is available for a smaller candidate set.
 All reliable person candidates remain available, including scenes with more than
 eight rectangles. SAM3D splits crowded frames into groups within the configured
-batch size; person indices and each person's four anchors are preserved.
+batch size; person indices and each person's five anchors are preserved.
 The untouched initial full-video placeholder is replaced by scene regions.
 On an edited project, automatic mode fills uncovered intervals and retains
 existing regions, including disabled or locked ones.
 
-Each person gets **mouth, pelvis, left hand, and right hand** candidates from the
+Each person gets **mouth, pelvis, chest, left hand, and right hand** candidates from the
 same pose extraction. Motion Studio keeps these in one scene block with an
-anchor selector. A heuristic based on crop coverage, motion variation and abrupt
-pose changes suggests one candidate for Main. It does not identify contact or
+anchor selector. A heuristic combines crop coverage and pose reliability with
+substantial repeated strokes, rhythm, regular reversals, and smoothness to suggest
+one candidate for Main. Cuts and missing poses are measured separately, and large
+pose jumps reduce the shape contribution. Shape analysis uses the existing curves;
+chest shares the same pose extraction. See the [selection audit](automatic-selection.md)
+for the measured agreement with reviewed choices. It does not identify contact or
 guarantee that the suggested motion is the one you want. Existing authored Main
 edits and locks still use the usual rerun protection.
 
