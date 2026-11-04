@@ -18,6 +18,7 @@ from .vllm_client import FALLBACK_URL, normalize_url
 ACTIVE = {'queued', 'running'}
 VOICE_REFERENCE_LINE = '(S1) uses the voice from <Audio 1>.'
 DEFAULTS = dict(base_url='http://192.168.1.12:8000/v1', llm_model='qwen3.8-27b-twin-turbo-ultra',
+    enable_thinking=False,
     fallback_enabled=True, force_local=False, fallback_base_url=FALLBACK_URL, fallback_model='',
     megapixels=.3, preview_megapixels=.3, steps=20, seed=1, model='minimax_h3_fl2va_pruned_int8_convrot.safetensors',
     clip='qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', video_vae='minimax_h3_video_vae_fp16.safetensors',
@@ -98,6 +99,7 @@ def identifier(value):
 def settings(value):
     if not isinstance(value, dict): raise ValueError('Send Foley settings as an object.')
     result = {key: value.get(key, default) for key, default in DEFAULTS.items()}
+    if type(result['enable_thinking']) is not bool: raise ValueError('Thinking must be on or off.')
     if result['voice_reference'] not in ('none', 'random', 'selected'): raise ValueError('Choose no reference, a random voice or a specific library voice.')
     if not isinstance(result['voice_id'], str) or not re.fullmatch(r'[a-f0-9]{32}|', result['voice_id']):
         raise ValueError('Choose a voice from the catalogue.')

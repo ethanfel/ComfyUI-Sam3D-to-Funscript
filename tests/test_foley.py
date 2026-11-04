@@ -28,6 +28,8 @@ class FoleyTests(unittest.TestCase):
         self.folder = listing['folder']; self.clip = listing['entries'][0]['id']
         self.store = FoleyStore(self.folders.root)
         # All media/network work in these store tests is synthetic.
+        handoff = patch('sam3d_funscript.vllm_client.offload_for_generation')
+        self.handoff = handoff.start(); self.addCleanup(handoff.stop)
         self.voice_library = MagicMock()
         self.voice_library.choose.return_value = dict(id='sample', name='Test voice', duration_seconds=2.5,
             repo='ethanfel/private-voice-library', revision='a'*40, path='curated/previews/test.mp3', sha256='b'*64)

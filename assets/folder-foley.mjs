@@ -1,3 +1,4 @@
+import {profileControls, bindProfiles} from './llm-profiles.mjs';
 // Foley has its own review choice; it never changes the Audio sync label.
 export function videoVariant(video, url, original, failed=()=>{}) {
     const controller=new AbortController();let loading=true;
@@ -112,7 +113,7 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
         <p id="foley-community-hint" class="hint">Matches your clip’s tags across H3 LoRAs. Civitai also searches beyond cached examples using the saved Civitai API key.</p>
         <label class="foley-setting">LoRA Manager URL<input id="foley-lora_manager_url" type="url" value="http://127.0.0.1:8189"></label>
         <div class="foley-server-options"><label><input id="foley-force_local" type="checkbox"> Always use local (skip main)</label><label><input id="foley-fallback_enabled" type="checkbox"> Use local when main is busy or unavailable</label></div>
-        <fieldset class="foley-server"><legend>Main server</legend><div class="foley-settings-pair">
+        ${profileControls('foley-')}<fieldset class="foley-server"><legend>Main server</legend><div class="foley-settings-pair">
           <label class="foley-setting">API URL<input id="foley-base_url" type="url"></label><label class="foley-setting">Vision model<input id="foley-llm_model"></label>
         </div></fieldset>
         <fieldset class="foley-server"><legend>Local server</legend><div class="foley-settings-pair">
@@ -127,7 +128,8 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
     const emptyDialogue=()=>({enabled:false,timing_id:'',wording:'original',match_delivery:true,rewrite:'',lines:[]});
     let formMode='foley',promptContext={mode:'foley',speech:''},dialogue=emptyDialogue(),speechPreview=null,pendingDelete=null;
     let profiles=null,canAutoProfile=false,promptNeedsReview=false,voiceLibrary=null;
-    const fields=['base_url','llm_model','fallback_enabled','force_local','fallback_base_url','fallback_model','model','lora','lora_strength','clip','video_vae','audio_vae','megapixels','preview_megapixels','steps','seed','segment_seconds','speech_model','speech_language','speech_detection','kitchen_attention','voice_reference','voice_id','community_examples','civitai_examples','lora_manager_url'];
+    const fields=['enable_thinking','base_url','llm_model','fallback_enabled','force_local','fallback_base_url','fallback_model','model','lora','lora_strength','clip','video_vae','audio_vae','megapixels','preview_megapixels','steps','seed','segment_seconds','speech_model','speech_language','speech_detection','kitchen_attention','voice_reference','voice_id','community_examples','civitai_examples','lora_manager_url'];
+    const promptProfiles=bindProfiles($,()=>{dirty=true;remember();controls();});
     const kitchenKey=`s3f-foley-kitchen:${folder}`;
     let kitchenPreference=null;
     try{const stored=localStorage.getItem(kitchenKey);if(stored==='on'||stored==='off')kitchenPreference=stored==='on';}catch{}
@@ -230,6 +232,7 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
     function controls(){
         const active=['queued','running'].includes(value?.job?.state),locked=busy||blocked||active||!value||!supported;
         for(const id of ['save','prompt-generate',...fields,'instruction','prompt','speech'])$(id).disabled=locked;
+        promptProfiles.sync();promptProfiles.lock(locked);
         $('fallback_enabled').disabled=locked||$('force_local').checked;
         const communitySupported=typeof value?.settings?.community_examples==='boolean';
         $('community_examples').disabled=locked||!communitySupported;
@@ -431,8 +434,8 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
         if(initial)canAutoProfile=!saved&&incoming.direction_saved===false&&!incoming.last_used_settings;
         if(incoming.direction_saved)canAutoProfile=false;
         for(const key of fields){
-            if(key==='fallback_enabled'||key==='force_local'||key==='community_examples'||key==='civitai_examples'){
-                if(form)$(key).checked=form.settings?.[key]??incoming.settings[key]??(key!=='force_local');
+            if(key==='enable_thinking'||key==='fallback_enabled'||key==='force_local'||key==='community_examples'||key==='civitai_examples'){
+                if(form)$(key).checked=form.settings?.[key]??incoming.settings[key]??(!['force_local','enable_thinking'].includes(key));
                 continue;
             }
             if(key==='kitchen_attention'){

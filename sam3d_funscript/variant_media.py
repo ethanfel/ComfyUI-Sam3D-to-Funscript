@@ -16,7 +16,7 @@ from .foley import source_stamp
 from .foley_media import command, probe, proxy as legacy_proxy, validate_checkpoint
 from .reference import atomic_json
 from .variants import ENGINES, signature
-from .vllm_client import completion
+from .vllm_client import completion, offload_for_generation
 
 
 def capabilities():
@@ -147,6 +147,7 @@ def create_mask(source,directory,job,check,progress):
     target=directory/'masks'/key;target.mkdir(parents=True,exist_ok=True)
     manifest=target/'mask.json'
     if manifest.is_file() and (target/'alpha.mkv').is_file() and (target/'preview.mp4').is_file():return json.loads(manifest.read_text())
+    offload_for_generation(options, check, progress)
     path,info=proxy(source,directory/'cache',options,check,progress)
     size=probe(path,check);w,h=size['width'],size['height']
     at=min(round(options['mask_time']*24),max(0,math.ceil(info['duration']*24)-1))
@@ -223,6 +224,7 @@ def generate(source,directory,job,check,progress):
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3SigmaShift
     from comfy_extras.nodes_custom_sampler import Guider_Basic, Noise_RandomNoise, SamplerCustomAdvanced, BetaSamplingScheduler
     options=job['settings'];profile=ENGINES[options['engine']]
+    offload_for_generation(options, check, progress)
     models=validate_models(options);caps=capabilities()
     path,info=proxy(source,directory/'cache',options,check,progress)
     size=probe(path,check);w,h=size['width'],size['height']

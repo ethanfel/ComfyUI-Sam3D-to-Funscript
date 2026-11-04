@@ -328,6 +328,8 @@ def generate(source, cache, target, job, check, progress):
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3SigmaShift, _empty_av_latent
     from comfy_extras.nodes_audio import vae_decode_audio
     options = job['settings']; validate_models(options)
+    from .vllm_client import offload_for_generation
+    offload_for_generation(options, check, progress)
     if options.get('kitchen_attention', False):
         from comfy.ldm.modules.attention import get_attention_function
         from comfy_extras.nodes_model_advanced import ModelAttentionBackend

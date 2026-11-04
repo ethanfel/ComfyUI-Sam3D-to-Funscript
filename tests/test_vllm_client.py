@@ -57,11 +57,84 @@ class VLLMTests(unittest.TestCase):
 
     def paths(self): return [url for url, _ in self.server.calls]
 
+    def test_scene_batch_wakes_once_preserves_level2_and_releases_after_all_requests(self):
+        self.options['force_local']=True
+        self.server.states[LOCAL]=self.server.state('offloaded','level2')
+        with client.CompletionSession(self.options,lambda:None,self.progress.append) as send:
+            for _ in range(3):send(self.payload)
+            self.assertEqual(self.server.states[LOCAL]['state'],'ready')
+            self.assertFalse(any(p.endswith('/unload') for p in self.paths()))
+        self.assertEqual(sum(p.endswith('/load') for p in self.paths()),1)
+        self.assertEqual(sum(p.endswith('/unload') for p in self.paths()),1)
+        self.assertEqual(self.paths().count(LOCAL+'/chat/completions'),3)
+        self.assertEqual(self.paths().count(LOCAL+'/models'),1)
+        self.assertEqual(self.server.states[LOCAL]['state'],'offloaded')
+        self.assertFalse(any(p.endswith('/stop') for p in self.paths()))
+        self.unload.assert_called_once()
+
+    def test_scene_batch_cached_empty_and_cancellation_release(self):
+        with client.CompletionSession(self.options,lambda:None,self.progress.append): pass
+        self.assertEqual(self.server.calls,[])
+        class Cancelled(Exception): pass
+        def check():
+            if any(p.endswith('/chat/completions') for p in self.paths()):raise Cancelled()
+        with self.assertRaises(Cancelled),client.CompletionSession(self.options,check,self.progress.append) as send:
+            send(self.payload)
+        self.assertEqual(self.server.states[MAIN]['state'],'ready')
+        self.assertFalse(any(p.endswith(('/unload','/stop')) for p in self.paths()))
+
+    def test_scene_batch_busy_primary_switches_once_and_keeps_local_for_batch(self):
+        self.server.states[MAIN]['inflight_requests']=1
+        with client.CompletionSession(self.options,lambda:None,self.progress.append) as send:
+            send(self.payload);send(self.payload)
+        self.assertEqual(sum(p==MAIN.removesuffix('/v1')+'/on-demand/status' for p in self.paths()),1)
+        self.assertEqual(self.paths().count(LOCAL+'/chat/completions'),2)
+        self.assertFalse(any(p==MAIN.removesuffix('/v1')+'/on-demand/unload' for p in self.paths()))
+
     def test_main_success_never_touches_local_gpu(self):
         self.call()
         self.assertFalse(any(url.startswith('http://127.') for url in self.paths()))
         self.unload.assert_not_called()
-        self.assertEqual(self.server.states[MAIN]['state'], 'offloaded')
+        self.assertEqual(self.server.states[MAIN]['state'], 'ready')
+        self.assertFalse(any(p.endswith(('/unload','/stop')) for p in self.paths()))
+
+    def test_main_stays_warm_across_scene_tracking_and_review_batches(self):
+        for _ in range(3):
+            with client.CompletionSession(self.options,lambda:None,self.progress.append) as send:
+                send(self.payload)
+            self.assertEqual(self.server.states[MAIN]['state'],'ready')
+        self.assertEqual(sum(p.endswith('/load') for p in self.paths()),1)
+        self.assertFalse(any(p.endswith(('/unload','/stop')) for p in self.paths()))
+        self.unload.assert_not_called()
+        self.assertFalse(any('Offloading' in message for message in self.progress))
+
+    def test_ready_main_stays_loaded_on_request_failure(self):
+        self.server.states[MAIN]=self.server.state('ready','level2')
+        self.server.failures[MAIN+'/chat/completions']=HTTPError('',500,'busy',{},None)
+        self.call()
+        self.assertEqual(self.server.states[MAIN]['state'],'ready')
+        self.assertEqual(self.server.states[LOCAL]['state'],'unloaded')
+        self.assertFalse(any(p.startswith('http://main.') and p.endswith(('/load','/unload','/stop')) for p in self.paths()))
+
+    def test_speech_handoff_offloads_idle_local_without_stopping_level2(self):
+        self.server.states[LOCAL]=self.server.state('ready','level2')
+        client.offload_local(self.options,lambda:None,self.progress.append)
+        self.assertEqual(self.server.states[LOCAL]['state'],'offloaded')
+        self.assertTrue(self.server.states[LOCAL]['process_running'])
+        self.assertTrue(all(url.startswith('http://127.') for url in self.paths()))
+        self.assertEqual(self.paths().count('http://127.0.0.1:8002/on-demand/unload'),1)
+        self.assertFalse(any(url.endswith('/load') or url.endswith('/stop') for url in self.paths()))
+
+    def test_speech_handoff_refuses_busy_local_and_ignores_absent_controller(self):
+        self.server.states[LOCAL]=self.server.state('ready','level2')
+        self.server.states[LOCAL]['inflight_requests']=1
+        with self.assertRaises(client.Unavailable):client.offload_local(self.options,lambda:None,self.progress.append)
+        self.assertFalse(any(url.endswith('/unload') for url in self.paths()))
+        url='http://127.0.0.1:8002/on-demand/status'
+        for error in [URLError(ConnectionRefusedError()),HTTPError(url,404,'No controller',{},None)]:
+            self.server.failures[url]=error
+            client.offload_local(self.options,lambda:None,self.progress.append)
+        self.assertFalse(any(url.endswith('/unload') for url in self.paths()))
 
     def test_research_conversation_uses_one_load_offload_cycle(self):
         owner=self
@@ -131,7 +204,7 @@ class VLLMTests(unittest.TestCase):
         self.server.failures[MAIN+'/chat/completions']=HTTPError('',503,'busy',{},None)
         client.completion(self.options,self.payload,lambda:None,self.progress.append,research=Research())
         self.assertEqual(seen,[self.payload,self.payload])
-        self.assertEqual(self.server.states[MAIN]['state'],'offloaded')
+        self.assertEqual(self.server.states[MAIN]['state'],'ready')
         self.assertEqual(self.server.states[LOCAL]['state'],'unloaded')
 
     def test_force_local_skips_healthy_main_even_when_automatic_fallback_is_off(self):
@@ -230,9 +303,10 @@ class VLLMTests(unittest.TestCase):
         self.assertEqual(self.server.states[LOCAL]['state'], 'unloaded')
 
     def test_failed_handoff_is_not_hidden_by_fallback(self):
-        self.server.failures['http://main.test/on-demand/unload'] = HTTPError('', 500, 'cannot offload', {}, None)
+        self.options['force_local']=True
+        self.server.failures['http://127.0.0.1:8002/on-demand/unload'] = HTTPError('', 500, 'cannot offload', {}, None)
         with self.assertRaises(client.HandoffError): self.call()
-        self.assertFalse(any(url.startswith('http://127.') for url in self.paths()))
+        self.assertFalse(any(url.startswith('http://main.') for url in self.paths()))
 
     def test_cancelled_load_finishes_then_releases_before_returning(self):
         self.server.states[MAIN]['inflight_requests'] = 1
