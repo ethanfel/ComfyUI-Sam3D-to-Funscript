@@ -474,6 +474,14 @@ stabilization regions may overlap each other because their lanes have different
 purposes. Stabilization boundaries divide processing even when one tracking region
 crosses them.
 
+After splitting, **Apply to node** partitions matching saved detections in Motion
+Studio without rerunning tracking or changing the Main curve. Automatic review
+notes do not block this reuse. Apply also repairs an earlier saved split that did
+not reach Motion Studio, provided its tracking settings still match the cache.
+Splits reuse shared pose data across candidate tracks. Slow saves allow up to two
+minutes; after a lost reply, Apply checks the saved plan before reporting failure.
+Unconfirmed edits remain in the tab for retry.
+
 Stabilization regions choose where the source should be corrected before pose
 analysis. They use the existing CoTracker3 reference-stabilization backend. A
 reference selection needs a crop and at least three points on the same visible
@@ -906,6 +914,20 @@ Regenerate both distributed workflow formats with:
 ```bash
 python scripts/create_processing_timeline_workflow.py
 ```
+
+Select a segment and check **Audio sync** in **Region settings**, then **Apply
+to node**. This uses the Audio sync flag for an interval to fill later in another
+program. Apply clears Main motion inside that interval to a flat placeholder on
+all axes; existing source results remain available. Main must be unlocked.
+Both timelines label the interval **Audio sync**, and Motion Studio refreshes
+automatically after Apply. Tracking, target detection and automatic recovery
+skip it. Split segments inherit the flag and can be changed independently.
+Clearing the flag permits tracking again; it does not automatically restore an
+old Main curve. Reapplying the same flag preserves motion authored there later.
+Navigation and processing save changed plans only. An explicit **Apply to node**
+can retry a saved split or Audio sync repair; simply moving to the next clip does
+not repeat that work. Required backend features share one compatibility check per
+save, with unsupported features still leaving the edits in the tab.
 
 The node pack remains GPL-3.0-only. Optional model code and weights retain their
 own licenses; CoTracker3 uses CC-BY-NC-4.0.

@@ -271,6 +271,29 @@ class DatasetUploadTests(unittest.TestCase):
                 with self.assertRaises(ValueError):self.upload.start(self.folder,'tester/combined',**options)
             worker.assert_not_called()
 
+    def test_cleanup_is_separate_previewed_and_preserves_upload_preferences(self):
+        key='synthetic-cleanup-test-key'
+        with patch('sam3d_funscript.dataset_upload.threading.Thread') as worker:
+            for options in (dict(cleanup='apply'),dict(cleanup='apply',encryption_key=key),
+                            dict(cleanup='preview',simulate=True,encryption_key=key),
+                            dict(cleanup='preview',include_videos=True,encryption_key=key)):
+                with self.assertRaises(ValueError):self.upload.start(self.folder,'tester/mixed',**options)
+            worker.assert_not_called()
+            result=self.upload.start(self.folder,'tester/mixed',cleanup='preview',encryption_key=key)
+        self.assertTrue(result['dataset_cleanup']);self.assertTrue(result['busy'])
+        plan=dict(token='a'*64,files=['index/aa/example.json'],missing=[],public_clips=1,media_files=0,protected_media=0)
+        with patch('sam3d_funscript.dataset_cleanup.cleanup_dataset',return_value=plan) as cleanup:
+            self.upload.run(self.folder,'tester/mixed',cleanup='preview',encryption_key=key)
+        self.assertIsNone(cleanup.call_args.kwargs['token'])
+        state=self.upload.read(self.folder);self.assertEqual(state['job']['stage'],'cleanup_ready');self.assertFalse(state['busy'])
+        self.assertIsNone(state['last_upload']);self.assertNotIn(key,self.upload.path(self.folder).read_text())
+        with patch('sam3d_funscript.dataset_upload.threading.Thread'):
+            self.upload.start(self.folder,'tester/mixed',cleanup='apply',cleanup_token=plan['token'],encryption_key=key)
+        with patch('sam3d_funscript.dataset_cleanup.cleanup_dataset',return_value={**plan,'deleted_files':1}) as cleanup:
+            self.upload.run(self.folder,'tester/mixed',cleanup='apply',cleanup_token=plan['token'],encryption_key=key)
+        self.assertEqual(cleanup.call_args.kwargs['token'],plan['token'])
+        self.assertEqual(self.upload.read(self.folder)['job']['stage'],'cleaned')
+
     def test_encryption_options_fail_closed_and_errors_redact_key(self):
         key = 'synthetic-test-secret-key'
         self.clip(folder='Example month')

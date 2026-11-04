@@ -30,6 +30,36 @@ class CivitaiMetadataTests(unittest.TestCase):
             result = self.store.start(self.folder, identifiers, 'civitai.red', 'test-secret', force)
         return result, thread.call_args.kwargs['args'] if thread.called else None
 
+    def test_tag_score_cache_migrates_names_only_and_resumes_without_refetching(self):
+        self.store.save([CivitaiLibrary.record(raw(123,tags=[{'id':1,'name':'walking'}]),'civitai.red')])
+        def start():
+            with patch('sam3d_funscript.civitai_metadata.threading.Thread') as thread:
+                job=self.store.start(self.folder,['123','456'],'civitai.red','test-secret',tags_only=True)
+            return job,thread.call_args.kwargs['args'] if thread.called else None
+        job,args=start();self.assertEqual(job['total'],2)
+        tags=[dict(id='1',name='walking',score=12,upVotes=9,downVotes=2,automated=True,vote=1,token='not saved')]
+        def fetch(identifier,*args):
+            if identifier=='456':raise ValueError('Offline')
+            return tags
+        with patch('sam3d_funscript.clip_tags.civitai_tag_data',side_effect=fetch):self.store.run(*args)
+        self.assertEqual(self.store.status(self.folder)['stage'],'error')
+        saved=self.store.read()['123'];self.assertEqual(saved['tags_version'],1)
+        self.assertEqual(saved['tags'][0]['score'],12);self.assertEqual(saved['tags'][0]['upVotes'],9)
+        self.assertNotIn('vote',saved['tags'][0]);self.assertNotIn('token',saved['tags'][0])
+        self.store.save([CivitaiLibrary.record(raw(123,tags=[dict(id=1,name='walking')]),'civitai.red')])
+        self.assertEqual(self.store.read()['123']['tags'],saved['tags'],'Sparse browse responses retain scores')
+        job,args=start();self.assertEqual((job['total'],job['skipped']),(1,1))
+        with patch('sam3d_funscript.clip_tags.civitai_tag_data',return_value=[]) as fetch:self.store.run(*args)
+        self.assertEqual(fetch.call_args.args[0],'456')
+        job,args=start();self.assertEqual(job['stage'],'complete');self.assertIsNone(args)
+        self.assertNotIn('test-secret',self.store.job_path(self.folder).read_text())
+
+    def test_invalid_tag_scores_are_not_preserved(self):
+        from sam3d_funscript.civitai_metadata import source_tags
+        result=source_tags([dict(id=1,name='walking',score=float('nan'),upVotes=-1,downVotes=True,automated='yes'),dict(id=2,name='outdoors',score=-2,upVotes=0,downVotes=3)])
+        self.assertEqual(result[0],dict(id='1',name='walking'))
+        self.assertEqual(result[1],dict(id='2',name='outdoors',score=-2,upVotes=0,downVotes=3))
+
     def test_tag_names_keep_remote_ids_without_completing_creator_recovery(self):
         self.store.save_tags('123','civitai.red',[{'id':'44','name':'realistic'}])
         result,args=self.start(['123'])

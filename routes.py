@@ -6,12 +6,11 @@ from fractions import Fraction
 import json
 import math
 import re
+import time
 import uuid
 from urllib.parse import quote
 
 from aiohttp import web
-import folder_paths
-from server import PromptServer
 
 from .sam3d_funscript.core import load_project
 from .sam3d_funscript.standalone import standalone_html
@@ -21,11 +20,17 @@ from .sam3d_funscript.processing_store import ProcessingStore, PlanConflict
 from .sam3d_funscript.video_audio import extract_video_audio
 
 
-def register_routes():
+def register_routes(server=None, paths=None):
+    if server is None:
+        from server import PromptServer
+        server = PromptServer.instance
+    if paths is None:
+        import folder_paths as paths
+    folder_paths = paths
     from .sam3d_funscript.folder_recovery import configure_recovery
     configure_recovery(Path(folder_paths.get_output_directory()) / 'sam3d_funscript',
                        Path(folder_paths.get_user_directory()) / 'sam3d_funscript_recovery')
-    routes = PromptServer.instance.routes
+    routes = server.routes
     assets = Path(__file__).parent / "assets"
     thumbnail_slots = asyncio.Semaphore(2)
     frame_index_slots = asyncio.Semaphore(1)
@@ -42,11 +47,69 @@ def register_routes():
         return FolderStore(Path(folder_paths.get_output_directory()) / "sam3d_funscript")
 
     from .sam3d_funscript.foley_routes import register as register_foley
-    register_foley(PromptServer.instance, folder_store)
+    register_foley(server, folder_store)
+    from .sam3d_funscript.category_routes import register as register_categories
+    register_categories(server, folder_store)
+    from .sam3d_funscript.series_routes import register as register_series
+    register_series(server, folder_store)
     from .sam3d_funscript.variant_routes import register as register_variants
-    register_variants(PromptServer.instance, folder_store)
+    register_variants(server, folder_store)
+
+    from .sam3d_funscript.companion_routes import register as register_companion
+    register_companion(server)
 
     civitai_download_slots = asyncio.Semaphore(2)
+    civitai_node_contexts = {}
+
+    @routes.post('/sam3d_funscript/civitai-node')
+    async def civitai_node_publish(request):
+        try:
+            body=await request.json()
+            if not isinstance(body,dict) or not isinstance(body.get('client'),str) or not re.fullmatch(r'[a-f0-9]{32}',body['client']):
+                raise ValueError('Invalid ComfyUI tab identity.')
+            nodes=body.get('nodes')
+            if not isinstance(nodes,list):raise ValueError('Send the current workflow folder nodes.')
+            cleaned=[]
+            for node in nodes:
+                if not isinstance(node,dict) or not isinstance(node.get('node'),str) or not 1<=len(node['node'])<=100:
+                    raise ValueError('Invalid folder node identity.')
+                folder=node.get('folder')
+                if folder is not None and not re.fullmatch(r'[a-f0-9]{32}',str(folder)):raise ValueError('Invalid prepared folder.')
+                if node.get('path') is not None and not isinstance(node['path'],str):raise ValueError('Invalid folder path.')
+                if type(node.get('recursive')) is not bool:raise ValueError('Invalid folder scope.')
+                cleaned.append(dict(node=node['node'],folder=folder,path=node.get('path'),recursive=node['recursive'],title=str(node.get('title','Folder Processing Timeline'))[:200]))
+            now=time.monotonic();client=body['client'];previous=civitai_node_contexts.get(client)
+            civitai_node_contexts[client]=dict(nodes=cleaned,preferred=body.get('preferred'),seen=now,
+                active=now if body.get('activate') else previous['active'] if previous else 0)
+            for key in list(civitai_node_contexts):
+                if now-civitai_node_contexts[key]['seen']>120:del civitai_node_contexts[key]
+            if len(civitai_node_contexts)>32:
+                oldest=min(civitai_node_contexts,key=lambda key:civitai_node_contexts[key]['seen']);del civitai_node_contexts[oldest]
+            return web.json_response({'published':True},headers={'Cache-Control':'no-store'})
+        except (ValueError,TypeError,KeyError) as error:raise web.HTTPBadRequest(text=str(error))
+
+    @routes.get('/sam3d_funscript/civitai-node')
+    async def civitai_node_get(request):
+        now=time.monotonic()
+        contexts=[value for value in civitai_node_contexts.values() if now-value['seen']<=120]
+        if not contexts:return web.json_response(dict(host_connected=False,nodes=[],preferred=None),headers={'Cache-Control':'no-store'})
+        context=max(contexts,key=lambda value:value['active']);store=folder_store()
+        def resolve():
+            nodes=[]
+            for node in context['nodes']:
+                row=dict(node=node['node'],title=node['title'],folder=None,root=node['path'] or '',ready=False)
+                try:
+                    if not node['folder']:raise ValueError('Run Prepare on this Folder Processing Timeline node.')
+                    state=store.read(node['folder'])
+                    if state.get('kind')=='h3':raise ValueError('Choose a video Folder Processing Timeline node.')
+                    if node['path'] is not None and Path(node['path']).expanduser().resolve()!=Path(state['root']) or node['recursive']!=state['recursive']:
+                        raise ValueError('The node folder or include_subfolders changed. Run Prepare again.')
+                    if not Path(state['root']).is_dir():raise ValueError('The node folder is unavailable. Reconnect its drive.')
+                    row.update(folder=state['folder'],root=state['root'],ready=True)
+                except (ValueError,OSError) as error:row['error']=str(error)
+                nodes.append(row)
+            return dict(host_connected=True,nodes=nodes,preferred=context['preferred'])
+        return web.json_response(await asyncio.to_thread(resolve),headers={'Cache-Control':'no-store'})
 
     @routes.get('/sam3d_funscript/civitai-companion.user.js')
     async def civitai_userscript(request):
@@ -83,7 +146,11 @@ def register_routes():
         from .sam3d_funscript.civitai_library import CivitaiLibrary
         try:
             library=CivitaiLibrary(folder_store().root)
-            return web.json_response(await asyncio.to_thread(library.catalogue,request.match_info['folder']),headers={'Cache-Control':'no-store'})
+            identifiers=request.query['ids'].split(',') if request.query.get('ids') else [] if 'ids' in request.query else None
+            result=await asyncio.to_thread(library.catalogue,request.match_info['folder'],identifiers)
+            if hasattr(server,'decorate_listing'):
+                server.decorate_listing({'folder':result['folder'],'entries':[entry for copies in result['items'].values() for entry in copies]})
+            return web.json_response(result,headers={'Cache-Control':'no-store'})
         except (ValueError,OSError) as error:raise web.HTTPBadRequest(text=str(error))
 
     @routes.post('/sam3d_funscript/civitai/{folder}/{action}')
@@ -93,6 +160,11 @@ def register_routes():
             body=await request.json();library=CivitaiLibrary(folder_store().root)
             if not isinstance(body,dict):raise ValueError('Send a JSON object for the Civitai action.')
             folder=request.match_info['folder'];action=request.match_info['action']
+            identifiers=None
+            if 'ids' in request.query:
+                from .sam3d_funscript.civitai_library import video_id
+                identifiers=list(dict.fromkeys(video_id(value) for value in request.query['ids'].split(',') if value))
+                if len(identifiers)>200:raise ValueError('Request at most 200 clip statuses at once.')
             library.folders.read(folder)
             if action=='browse':result=await asyncio.to_thread(library.browse,folder,body)
             elif action=='gallery':result=await asyncio.to_thread(library.gallery,folder,body)
@@ -102,12 +174,15 @@ def register_routes():
                 catalogue=await asyncio.to_thread(library.catalogue,folder)
                 result=await asyncio.to_thread(library.metadata.start,folder,list(catalogue['items']),body.get('site','civitai.red'),library.token(),body.get('force',False))
             elif action=='metadata_stop':result=await asyncio.to_thread(library.metadata.stop,folder)
-            elif action=='category':result=await asyncio.to_thread(library.add_category,folder,body['name'])
-            elif action=='ignore':result=await asyncio.to_thread(library.ignore,folder,body['id'],body.get('ignored',True))
+            elif action=='category':result=await asyncio.to_thread(library.add_category,folder,body['name'],identifiers)
+            elif action=='series':result=await asyncio.to_thread(library.save_series,folder,body)
+            elif action=='ignore':result=await asyncio.to_thread(library.ignore,folder,body['id'],body.get('ignored',True),identifiers)
             elif action=='key':result=await asyncio.to_thread(library.set_token,body.get('token',''))
             elif action=='queue':
                 from .sam3d_funscript.folder_queue import FolderQueue
-                result=await asyncio.to_thread(FolderQueue(library.root).change,folder,body.get('action'),body)
+                queue=FolderQueue(library.root)
+                if body.get('action')=='download':result=await asyncio.to_thread(queue.start_downloads,folder)
+                else:result=await asyncio.to_thread(queue.change,folder,body.get('action'),body)
             elif action=='download':
                 async with civitai_download_slots:
                     result=await asyncio.to_thread(library.download,folder,body['id'],body['category'],body.get('site','civitai.red'))
@@ -121,7 +196,19 @@ def register_routes():
         try:
             store, folder = folder_store(), request.match_info['folder']
             clip = request.query.get('clip')
-            result = await asyncio.to_thread(store.clip_listing, folder, clip) if clip is not None else await asyncio.to_thread(store.scan, folder, refresh=request.query.get('refresh') == '1')
+            poll_token = request.query.get('poll')
+            job_token = None
+            if hasattr(server, 'folder_jobs'):
+                from .sam3d_funscript.reference import digest
+                job_token = digest([(job['id'], job['status']) for job in server.folder_jobs(folder)])
+            result = await asyncio.to_thread(store.clip_listing, folder, clip) if clip is not None else await asyncio.to_thread(store.poll, folder, poll_token.split(':')[0] if poll_token and job_token is not None else poll_token, refresh=request.query.get('refresh') == '1')
+            if result is None and job_token is not None and poll_token.split(':')[-1] != job_token:
+                result = await asyncio.to_thread(store.poll, folder, None)
+            if result is None:
+                return web.Response(status=304, headers={'Cache-Control': 'no-store'})
+            if job_token is not None:
+                server.decorate_listing(result)
+                if 'poll_token' in result: result['poll_token'] += ':' + job_token
             return web.json_response(result, headers={'Cache-Control': 'no-store'})
         except (ValueError, OSError) as error:
             raise web.HTTPBadRequest(text=str(error))
@@ -209,7 +296,7 @@ def register_routes():
                 from .sam3d_funscript.civitai_review import CivitaiReview
                 review=CivitaiReview(CivitaiLibrary(store.root))
                 if action=='civitai_approve':
-                    result=await asyncio.to_thread(review.approve,folder,body['clip'],body.get('category',''),body['revision'],body.get('replace',False),body.get('expected'))
+                    result=await asyncio.to_thread(review.approve,folder,body['clip'],body.get('category',''),body['revision'],body.get('replace',False),body.get('expected'),compact=body.get('compact') is True)
                 elif action=='civitai_category':
                     result=await asyncio.to_thread(review.categorize,folder,body['id'],body.get('clip'),body.get('category',''),body.get('client'))
                 else:result=await asyncio.to_thread(review.reject,folder,body['clip'])
@@ -235,7 +322,7 @@ def register_routes():
                 if action == 'dataset_status':
                     result = await asyncio.to_thread(uploader.read, folder)
                 else:
-                    options = {key: body[key] for key in ('encrypted', 'category', 'encryption_key', 'simulate', 'videos', 'include_videos') if key in body}
+                    options = {key: body[key] for key in ('encrypted', 'category', 'encryption_key', 'simulate', 'videos', 'include_videos', 'cleanup', 'cleanup_token') if key in body}
                     result = await asyncio.to_thread(uploader.start, folder, body.get('repo'), **options)
             elif action == 'intensity':
                 result = await asyncio.to_thread(store.intensity_estimate, folder, body['clip'])
@@ -270,7 +357,12 @@ def register_routes():
             elif action == 'preflight':
                 from .sam3d_funscript.folder_review import preflight
                 needs_tracker=False if body.get('queue') is True else await asyncio.to_thread(store.needs_tracker,folder,body.get('subfolder',''),body.get('retry_failed') is True,body.get('clip_ids'),reprocess=body.get('reprocess') is True)
-                result = await asyncio.to_thread(preflight, body.get('settings',{}), needs_tracker=needs_tracker)
+                method = 'sam3d'
+                if body.get('queue') is True:
+                    from .sam3d_funscript.folder_queue import FolderQueue
+                    queued = await asyncio.to_thread(FolderQueue(store.root).read, folder)
+                    method = queued.get('automatic_method', 'sam3d')
+                result = {'ok': any(state.get('online') for state in server.scheduler.status.values()), 'errors': [] if any(state.get('online') for state in server.scheduler.status.values()) else ['Both workers are offline.'], 'warnings': [], 'checks': ['Main-first routing with secondary fallback']} if hasattr(server, 'scheduler') else await asyncio.to_thread(preflight, body.get('settings',{}), needs_tracker=needs_tracker, automatic_method=method)
             else:
                 raise ValueError('Unknown folder action')
             return web.json_response(result)
@@ -473,10 +565,12 @@ def register_routes():
     @routes.get("/sam3d_funscript/editors/{session}")
     async def editor_get(request):
         try:
-            path = editor_store().path(request.match_info["session"])
+            path = await asyncio.to_thread(editor_store().readable_path, request.match_info["session"])
         except ValueError as error:
             raise web.HTTPBadRequest(text=str(error))
-        if not await asyncio.to_thread(path.is_file):
+        except OSError as error:
+            raise web.HTTPServiceUnavailable(text='The saved draft is temporarily unavailable. Keep Motion Studio open and retry.') from error
+        if path is None:
             return web.json_response(None, headers={'Cache-Control': 'no-store'})
         return web.FileResponse(path, headers={'Cache-Control': 'private, no-cache'})
 
@@ -498,6 +592,8 @@ def register_routes():
             raise web.HTTPConflict(text=str(error))
         except (ValueError, KeyError, TypeError) as error:
             raise web.HTTPBadRequest(text=str(error))
+        except OSError as error:
+            raise web.HTTPServiceUnavailable(text='Could not finish saving to the output drive. Your edits are kept in this tab; retry saving.') from error
 
     def project_path(request):
         name = request.match_info["project"]
@@ -512,9 +608,11 @@ def register_routes():
     @routes.get("/sam3d_funscript/assets/{name}")
     async def asset(request):
         name = request.match_info["name"]
+        if name == 'workspace-companion.mjs':
+            return web.FileResponse(assets / name, headers={'Cache-Control': 'no-cache'})
         if name == "viewer-standalone.html":
             return web.Response(text=standalone_html(), content_type="text/html", headers={"Cache-Control": "no-cache"})
-        if name not in ("llm-profiles.mjs", "folder-categories.mjs", "variant-mask.mjs", "folder-variants.mjs", "folder-variants.css", "folder-foley.mjs", "folder-upload.mjs", "folder-tags.mjs", "h3-project.mjs", "h3-project.css", "civitai-browser.mjs", "civitai-queue.mjs", "civitai-browser.css", "folder.html", "folder.js", "folder.css", "viewer.html", "viewer.js", "viewer.css", "curve.mjs", "curve-edit.mjs", "patterns.mjs", "audio-analysis.mjs", "audio-patterns.mjs", "audio-lane.mjs", "timeline.mjs", "editor-session.mjs", "viewport.mjs", "device-output.mjs", "reference.html", "reference.js", "reference.css", "reference-edit.mjs", "reference-mask.mjs", "stabilization-steps.mjs", "mesh-anchor.mjs", "video-preview.mjs", "processing-timeline.html", "processing-timeline.css", "processing-timeline.js", "processing-timeline-edit.mjs", "workspace.html", "workspace.css", "workspace.js", "workflow-host.mjs", "cut-markers.mjs", "cut-import.mjs", "timeline-layout.mjs", "frame-clock.mjs", "processing-state.mjs", "timeline-restore.mjs", "timeline-subject.mjs"):
+        if name not in ("llm-profiles.mjs", "category-audit.mjs", "series-builder.mjs", "series-builder.css", "category-manager.mjs", "category-manager.css", "folder-categories.mjs", "variant-mask.mjs", "folder-variants.mjs", "folder-variants.css", "folder-foley.mjs", "folder-upload.mjs", "folder-tags.mjs", "h3-project.mjs", "h3-project.css", "civitai-browser.mjs", "civitai-queue.mjs", "civitai-browser.css", "folder.html", "folder.js", "folder.css", "viewer.html", "viewer.js", "viewer.css", "curve.mjs", "curve-edit.mjs", "patterns.mjs", "audio-analysis.mjs", "audio-patterns.mjs", "audio-lane.mjs", "timeline.mjs", "editor-session.mjs", "viewport.mjs", "device-output.mjs", "reference.html", "reference.js", "reference.css", "reference-edit.mjs", "reference-mask.mjs", "stabilization-steps.mjs", "mesh-anchor.mjs", "video-preview.mjs", "processing-timeline.html", "processing-timeline.css", "processing-timeline.js", "processing-timeline-edit.mjs", "workspace.html", "workspace.css", "workspace.js", "workflow-host.mjs", "cut-markers.mjs", "cut-import.mjs", "timeline-layout.mjs", "frame-clock.mjs", "processing-state.mjs", "timeline-restore.mjs", "timeline-subject.mjs"):
             raise web.HTTPNotFound()
         # Module entry points and imported helpers must revalidate together after
         # an update. Heuristic caching can otherwise mix incompatible exports.
@@ -522,12 +620,12 @@ def register_routes():
 
     @routes.get("/sam3d_funscript/reference-capabilities")
     async def reference_capabilities(request):
-        return web.json_response({"keyframes": 1, "tracking_modes": ["online", "offline"], "timeline_stabilize": 1, "reference_masks": 1, "mask_anchors": 1, "image_motion": 1, "anchor_preview": 1, "timeline_scope": 1, "tracking_splits": 1, "subject_crop": 1, "automatic_scenes": 1, "automatic_stabilization": 1, "similarity_stabilization": 1, "orientation_stabilization": 1, "sam3_mask_seed": 1}, headers={"Cache-Control": "no-store"})
+        return web.json_response({"keyframes": 1, "tracking_modes": ["online", "offline"], "timeline_stabilize": 1, "reference_masks": 1, "mask_anchors": 1, "image_motion": 1, "anchor_preview": 1, "timeline_scope": 1, "tracking_splits": 1, "subject_crop": 1, "automatic_scenes": 1, "automatic_point_tracking": 1, "automatic_stabilization": 1, "similarity_stabilization": 1, "orientation_stabilization": 1, "sam3_mask_seed": 1, "image_target": 1, "image_target_processing": 1}, headers={"Cache-Control": "no-store"})
 
     @routes.get('/sam3d_funscript/mask-seed-models')
     async def mask_seed_models(request):
         from .sam3d_funscript.mask_seed import core_models
-        return web.json_response(await asyncio.to_thread(core_models), headers={'Cache-Control': 'no-store'})
+        return web.json_response((await server.capabilities())['mask'] if hasattr(server, 'capabilities') else await asyncio.to_thread(core_models), headers={'Cache-Control': 'no-store'})
 
     def reference_path(request):
         identifier = request.match_info["reference"]

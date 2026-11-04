@@ -1,12 +1,42 @@
 # Folder Processing Timeline
 
-Add **Folder Processing Timeline** (`S3F_FolderTimeline`) or load [the example workflow](../workflows/02_folder_library.json). Enter a folder path, leave **operation** on **prepare**, and queue once. **Open folder workspace** opens one clip at a time, with **Timeline** and **Motion Studio** tabs. Only the active editor and its video preview are visible; switching tabs pauses playback and keeps your edits, selection and scroll position. Opening a clip never starts playback. No output connections are needed.
+**Categories** adds [category rules and batch speech preparation](category-manager.md)
+using persistent local transcripts shared with Foley.
+
+Add **Folder Processing Timeline** (`S3F_FolderTimeline`) or load [the example workflow](../workflows/02_folder_library.json). Enter a folder path, leave **operation** on **prepare**, and queue once. **Open folder workspace** opens one clip at a time, with **Timeline** and **Motion Studio** tabs. Switching tabs pauses playback and carries the playhead to the other view of the same clip, keeping your edits, selection and scroll position. Click a point on a curve in Motion Studio, switch to Timeline, and split or process at the corresponding source frame. Opening a clip never starts playback. No output connections are needed.
+
+Returning to either editor checks for saved splits and detection results. A result
+arriving during a refresh triggers another read. Edits to separate source tracks
+can save together when their source data is unchanged; competing edits to the
+same track, changed locks or replaced source data still pause saving and keep the
+unsaved draft in its tab. **Download draft & load saved** backs up that draft before
+loading the server's version.
 
 The library tabs, review pools, folder picker and search share compact browsing rows. **Library info** shows the folder path and totals. **Filters & draft check** contains script-status and star filters, saved-draft analysis and nearby-clip preloading; its label counts active filters. **Folder tools** expands **Audio sync**, **Tags**, **Processing**, **Presets**, and **Hugging Face**. Open one tool at a time; click it again to collapse its panel.
 
-Category, ratings and approval stay visible on the current clip. Expand **Tags & draft checks** for tags, automatic curve selection, inspection flags and script versions. Its summary shows tag and flag counts and the suggested rating. Approval help and keyboard shortcuts are inside that section. These disclosures keep their state while moving between clips.
+Use **Processing → Finished queue clips** beside the review-list buttons while a queue is running. It limits both review lists, their counts and clip navigation to completed queue entries, excluding drafts waiting for reprocessing, active clips and failed passes. An active queue selects this filter when the workspace first opens unless this browser has a saved choice. **All clips including queued** restores the full view; clip labels identify waiting drafts and completed passes. A finished comparison can retain SAM3D as the best curve or flag a scene for manual work; completion does not imply that CoTracker replaced Main. If you reprocess the clip already open, its editors stay visible and read-only until processing finishes; other unfinished clips remain filtered out. These review filters do not change the processing queue.
+
+**Mark for Foley**, beside **Approve & next**, immediately saves a reminder without starting transcription, a prompt job or audio generation. Approve the script and keep reviewing; **Foley later** lists marked clips, including approved scripts, independently of the finished-queue filter. Uncheck the mark after handling the audio. The reminder is stored as a `[Foley needed]` line in the existing private review note, kept separate from the displayed note text and from content tags. It survives navigation, reloads and category moves using the existing review API, so this interface update needs no ComfyUI restart.
+
+Category, ratings and approval stay visible on the current clip. Expand **Tags & draft checks** for tags, automatic curve selection, inspection flags and script versions. Its summary shows tag and flag counts and the suggested rating. Approval help and keyboard shortcuts are inside that section. Long automatic explanations are inside **Review notes**, collapsed by default. These disclosures keep their state while moving between clips.
+
+The **Timeline** title, Apply button and Automatic/Plan/Layout menus share one compact header. Click **Video timeline** to collapse the filmstrip and lanes, giving the preview and Region settings more height. The browser remembers this choice and separate resized heights for expanded and collapsed views.
 
 When switching clips, the editor area keeps its height and shows a loading indicator over the paused previous view. The incoming editor replaces it after its project and first video frame are ready. Your selected editor tab and scroll position are retained. The previous view is read-only during this transition; it cannot receive edits or approvals intended for the next clip. If loading stalls, **Reload editor** retries just that panel.
+
+**Approve & next** saves the editors once, approves the current clip, then opens
+the next clip before refreshing the workspace. It does not reload the approved
+video in between, including when approval moves a temporary download into its
+category. If opening the next clip fails, the successful approval is kept and
+the interface reports the navigation error separately.
+
+Background refresh checks for saved library and queue changes before scanning.
+An unchanged library returns a small unchanged response without walking the video
+folders or rebuilding the list. External file additions or removals are picked
+up roughly once a minute while the window is visible; **Refresh** scans immediately.
+Opening and approving clips still checks their current files and processing state.
+Saved-version ratings update only that version's metadata, without saving the
+editors or reloading review flags.
 
 **Preload next clip** is on by default. Once the current editors are ready, it prepares one saved clip ahead, including its Timeline, Motion Studio and paused video preview. It follows the filtered review order, including random order, and releases the unused preload when that selection changes. It does not open a review lease, process a video, or save the next draft; queued and processing clips are excluded. Next, Skip and Approve & next reuse the prepared editors after saving the current clip and checking for newer saved changes. Untick the option to save memory and background bandwidth. First-time clips without a saved workspace still load normally.
 
@@ -144,7 +174,7 @@ is reported instead of saving a stale suggestion.
 
 The estimator uses sustained travel speed, stroke range and repetition across the whole clip, including pauses. It discounts tiny jitter, isolated spikes and connections across known scene cuts. It estimates relative intensity, not physical device speed or a quality score. Other axes are not included. The hint shows typical range and cycles per second; manual values keep the current suggestion available for comparison. Approval and automatic dataset exports recompute from the saved Main curve.
 
-**Skip for now** saves your edits, pauses local review and bulk processing for that clip, and opens the next non-skipped clip in the current filtered review order. It keeps the draft, rating, note and existing scripts. **Skip & next** and its keyboard shortcut do the same. If no eligible clips remain, a message prompts you to change filters or restore the current video. A failed save prevents skipping and advancing. Choose **Show → Skipped for now** or **All videos**, then **Restore video** when ready to work on it. This is a local review choice: it does not withdraw the script from HF. Saved generated Main scripts remain eligible for publication, and uploads keep the last published result until a replacement is ready.
+**Skip & next** saves your edits, pauses local review and bulk processing for that clip, and opens the next non-skipped clip in the current filtered review order. It keeps the draft, rating, note and existing scripts. **Alt + Backspace** does the same. If no eligible clips remain, a message prompts you to change filters or restore the current video. A failed save prevents skipping and advancing. Choose **Show → Skipped for now** or **All videos**, then **Restore video** when ready to work on it. This is a local review choice: it does not withdraw the script from HF. Saved generated Main scripts remain eligible for publication, and uploads keep the last published result until a replacement is ready.
 
 Drafts, review decisions, batch progress and versions live under ComfyUI's output directory in `sam3d_funscript/processing`, `editor_sessions`, `folders` and `folder_versions`. Keep these directories to retain ratings, skipped status, versions and editable drafts. Matching scripts remain detectable without those records. Source videos are unchanged. The ComfyUI server needs access to the selected folder and write permission beside videos when you approve.
 

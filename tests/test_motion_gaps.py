@@ -231,5 +231,38 @@ class MotionGapTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.assertFalse(self.fill(observed,hidden,sections,limit)[1].any())
 
+    def locally_repeating_motion(self):
+        self.times=np.arange(0,12000,20.)
+        phase=2*np.pi*(self.times/400+.1*np.sin(self.times/850))
+        self.truth=.08*np.sin(phase)
+        # Fast turns keep disappearing while the pace drifts over the clip.
+        # There is too little contiguous support for the short-velocity bridge.
+        self.hidden=self.truth>.026
+        return (self.times>=1600)&(self.times<1760)
+
+    def test_local_rhythm_survives_distant_changes_of_pace(self):
+        gap=self.locally_repeating_motion()
+        for sign in (1,-1):
+            with self.subTest(sign=sign):
+                filled,inferred,reports=self.fill(sign*self.truth)
+                self.assertTrue(inferred[gap].all())
+                self.assertLess(np.max(abs(filled[gap]-sign*self.truth[gap])),.006)
+                self.assertTrue(any(r['start_ms']==1600 and r.get('context_ms',6000)<6000 for r in reports))
+
+    def test_local_rhythm_still_requires_agreement_and_observations_on_both_sides(self):
+        gap=self.locally_repeating_motion()
+        for scenario in ('stop','jump','changed_pace','noise','cut','limit'):
+            truth=self.truth.copy();hidden=self.hidden.copy();sections=np.zeros(len(truth),int);limit=1500
+            after=self.times>=1760
+            if scenario=='stop':truth[after]=.02;hidden[after]=False
+            if scenario=='jump':truth[after]+=.2
+            if scenario=='changed_pace':
+                truth[after]=.08*np.sin(2*np.pi*self.times[after]/600);hidden[after]=truth[after]>.026
+            if scenario=='noise':truth+=np.random.default_rng(91).normal(0,.03,len(truth))
+            if scenario=='cut':sections[self.times>=1660]=1
+            if scenario=='limit':limit=100
+            with self.subTest(scenario=scenario):
+                self.assertFalse(self.fill(truth,hidden,sections,limit)[1][gap].any())
+
 
 if __name__ == '__main__': unittest.main()

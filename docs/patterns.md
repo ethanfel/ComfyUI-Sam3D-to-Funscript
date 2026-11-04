@@ -2,6 +2,24 @@
 
 Motion Studio has **Fill gaps & generate patterns** just above the main curve. It works in the embedded editor, the shared workspace and downloaded offline viewers. No model inference or extra dependency is required.
 
+For quick corrections, **Shift-drag around the error** on Main or a source
+curve. A toolbar appears directly below that curve:
+
+- **Delete selected points** removes points in the marked range. The remaining
+  neighbors connect with a straight line; video timing and the first and last
+  curve points stay fixed. **Delete** or **Backspace** does the same while the
+  curve is focused. Typing in a field never deletes curve points.
+- **Repair selection** previews motion estimated from nearby cycles, even for
+  errors that were not flagged as tracking gaps. Select a short error (up to
+  three seconds) with good endpoints, review the pink line, then **Apply repair**
+  or **Cancel preview**. Scene cuts are kept separate.
+- **Undo** restores the previous edit. Applied repairs are also saved under
+  **Applied patterns**, where they can be removed after reopening the project.
+
+To delete or move individual points, enable **Edit points**: right-click a
+point to delete it, drag to move it, or double-click to add one. This also works
+on dense curves; zoom in when nearby points overlap.
+
 1. Select **Main** and the axis you want to edit, or click **Edit** on a source track.
 2. Shift-drag a range on its curve, or set **In** and **Out**. For insertion, seek to a starting time, enter **Duration**, then click **Set range at playhead**.
 3. Choose a tool and click **Preview replacement**. A dashed pink curve shows the candidate. Changing its controls updates the preview after a short delay.
@@ -58,5 +76,10 @@ pattern records for that axis; a partial source copy replaces intersecting recor
 Older applied patterns have no saved restoration record; use Undo if it is still
 available. Regenerating a curve or rerunning changed unlocked inputs replaces its
 pattern records along with its motion. Lock the curve to preserve both.
+
+After **Repair gaps**, drift removal and normalization follow the repaired
+motion continuously, including its joins. The original tracking-loss shading
+stays visible for review, but does not pin the repair to its previous height.
+Scene cuts, source boundaries and unrepaired gaps remain protected.
 
 Lock finished curves to preserve them across workflow reruns. An unlocked generated curve follows the same rerun behavior as other manual edits. Downloaded projects contain the applied actions, and downloaded viewers include both editing tools with no network requirement. Previously downloaded viewers keep the version of the tools bundled when they were exported.

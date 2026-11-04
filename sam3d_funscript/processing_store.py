@@ -11,6 +11,12 @@ from .reference import atomic_json, digest
 LOCK = threading.RLock()
 
 
+def _without_annotations(plan):
+    """Review flags and editor selection do not change a detection or its curves."""
+    return {**{k: v for k, v in plan.items() if k not in ('selection', 'selected_ids')},
+            'tracking': [{k: v for k, v in r.items() if k != 'audio_sync'} for r in plan['tracking']]}
+
+
 class PlanConflict(ValueError):
     pass
 
@@ -61,15 +67,31 @@ class ProcessingStore:
             if plan.get("source_id") and plan["source_id"] != state["info"]["source_id"]:
                 raise PlanConflict("The source video changed. Reload the timeline before saving.")
             self.protect_locks(normalize_plan(state["plan"], state["info"]), normalized)
+            from .processing_split import retain_splits
+            from .audio_sync import sync_editor
             if normalized != state["plan"]:
                 previous, was_current = state['plan'], state.get('result_current', False)
                 state["plan"] = normalized
                 state["revision"] += 1
+                if _without_annotations(normalized) == _without_annotations(previous):
+                    if sync_editor(self, state, previous):
+                        return state
+                    return self.write(state)
                 state["result_current"] = False
-                from .processing_split import retain_splits
                 if retain_splits(self, state, previous, was_current):
                     return state
+                if sync_editor(self, state, previous):
+                    return state
                 self.write(state)
+            else:
+                if sync_editor(self, state):
+                    return state
+                # Re-applying also repairs a previously saved split whose
+                # cached detection was not partitioned. A no-op stays a no-op.
+                repaired = copy.deepcopy(state)
+                repaired['revision'] += 1
+                if retain_splits(self, repaired, state['plan'], state.get('result_current', False)):
+                    return repaired
             return state
 
     def prepare(self, session, info, raw_plan="{}"):

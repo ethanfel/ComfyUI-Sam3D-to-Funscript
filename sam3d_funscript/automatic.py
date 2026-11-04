@@ -8,7 +8,6 @@ import math
 import tempfile
 
 import numpy as np
-import torch
 
 from .reference import atomic_json, digest
 from .video import fingerprint, video_frames
@@ -113,6 +112,7 @@ class PersonDetector:
             raise ValueError('The automatic detector has no person class.')
 
     def __call__(self, rgb):
+        import torch
         # A device object avoids Ultralytics hiding all GPUs in the process environment.
         result = self.model.predict(rgb[..., ::-1].copy(), classes=self.classes, conf=self.confidence,
                                     imgsz=640, device=torch.device('cpu'), verbose=False, save=False,
@@ -213,27 +213,47 @@ def available_scenes(info, cuts, plan, replace_default=False):
 
 
 def prepare_automatic(info, plan, cuts, root, *, replace_default=False, people_mode='all', use_cache=True, confidence=.4,
-                      progress=None, interrupt=None, detector=None, min_track_confidence=.45):
+                      progress=None, interrupt=None, detector=None, min_track_confidence=.45, vision_fallback=False, method='sam3d'):
     from .processing_timeline import normalize_plan
     if people_mode not in ('all', 'prominent'):
         raise ValueError('Automatic people mode must be all or prominent')
     if cuts.get('source_id') != info['source_id']:
         raise ValueError('Automatic scene cuts belong to another video')
+    if type(vision_fallback) is not bool:
+        raise ValueError('Vision fallback must be a boolean')
+    if method not in ('sam3d', 'cotracker'):
+        raise ValueError('Choose SAM3D or CoTracker automatic processing')
     existing, scenes = available_scenes(info, cuts, plan, replace_default)
     output = deepcopy(plan); output['tracking'] = existing
+    for region in existing:
+        if region.get('automatic') and not region['locked'] and (vision_fallback or 'vision_fallback' in region['automatic']):
+            region['automatic']['vision_fallback'] = vision_fallback
+        if region.get('automatic') and not region['locked'] and (method != 'sam3d' or 'method' in region['automatic']):
+            region['automatic']['method'] = method
     if not scenes:
         return output, {'scenes_added': 0, 'review': [], 'message': 'Existing regions cover this video. Automatic mode only fills gaps.'}
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or not .05 <= confidence <= 1:
         raise ValueError('Person confidence must be between 0.05 and 1.')
     if type(min_track_confidence) not in (int, float) or not math.isfinite(min_track_confidence) or not .05 <= min_track_confidence <= 1:
         raise ValueError('Track confidence must be between 0.05 and 1.')
-    path = detector_path() if detector is None else None
+    path = detector_path() if detector is None and method == 'sam3d' else None
     detector_key = fingerprint(path) if path else {'test_detector': True}
     detector_instance = detector
     reviews = []
     for index, (shot, start, end) in enumerate(scenes):
         if interrupt: interrupt()
         if progress: progress({'stage': 'auto_people', 'completed_jobs': index, 'total_jobs': len(scenes), 'scene': shot})
+        if method == 'cotracker':
+            if end-start < 100:
+                review = ['Scene too short for motion extraction']
+            else:
+                review = []
+            clip_name = next((s.get('name') for s in cuts.get('segments', []) if s['start_ms'] <= start < s['end_ms']), None)
+            output['tracking'].append(dict(id='auto_'+digest([info['source_id'], start, end]), name=clip_name or f'Scene {shot}',
+                start_ms=start, end_ms=end, enabled=not review, anchor='pelvis', person=0, rois=[[0,0,1,1]], smoothing_ms=30,
+                automatic=dict(version=VERSION, suggest=True, people=[], review=review, samples=0, method='cotracker', vision_fallback=True)))
+            if review: reviews.append(dict(id=output['tracking'][-1]['id'], name=output['tracking'][-1]['name'], reasons=review))
+            continue
         key = digest([VERSION, info['source'], start, end, detector_key, {'fps':2, 'confidence':confidence, 'size':640}])
         cache = Path(root) / 'people' / (key+'.json')
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -255,7 +275,7 @@ def prepare_automatic(info, plan, cuts, root, *, replace_default=False, people_m
         if omitted: review.append(f'{omitted} additional person detections omitted')
         if not people: review.append('No reliable person box; draw a crop and enable this scene')
         if end-start < 100: review.append('Scene too short for motion extraction')
-        enabled = bool(people) and end-start >= 100
+        enabled = (bool(people) or vision_fallback) and end-start >= 100
         clip_name = next((s.get('name') for s in cuts.get('segments', [])
                           if s['start_ms'] <= start < s['end_ms']), None)
         region = {'id': 'auto_'+digest([info['source_id'], start, end]), 'name': clip_name or f'Scene {shot}',
@@ -264,6 +284,7 @@ def prepare_automatic(info, plan, cuts, root, *, replace_default=False, people_m
                   'additional_anchors': [anchor for anchor in AUTO_ANCHORS if anchor!='pelvis'],
                   'candidate_people': list(range(len(people))) or [0],
                   'automatic': {'version': VERSION, 'suggest': True, 'people': people, 'review': review, 'samples': len(samples)}}
+        if vision_fallback: region['automatic']['vision_fallback'] = True
         output['tracking'].append(region)
         if review: reviews.append({'id': region['id'], 'name': region['name'], 'reasons': review})
     return normalize_plan(output, info), {'scenes_added': len(scenes), 'review': reviews}

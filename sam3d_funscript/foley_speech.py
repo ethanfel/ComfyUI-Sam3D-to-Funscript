@@ -1,14 +1,18 @@
 """Original speech timings and editable dialogue cues for replacement audio."""
 import hashlib
+import ctypes
+from importlib.metadata import distribution, PackageNotFoundError
 import json
 import math
 import os
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 
 from .reference import atomic_json
+from .vllm_client import offload_local, release_comfy
 
 MODELS = ('small', 'medium', 'large-v3', 'large-v3-turbo')
 EXTRACTOR_VERSION = 2
@@ -115,9 +119,14 @@ def timed_context(job, start=0, end=None, *, writer=False):
     return instruction + '\n' + json.dumps(rows, ensure_ascii=False)
 
 
-def recover_short_speech(model, audio, words, language, duration, check, progress):
+def batched_segments(model, audio, **options):
+    from faster_whisper import BatchedInferencePipeline
+    return BatchedInferencePipeline(model).transcribe(audio,without_timestamps=False,**options)
+
+
+def recover_short_speech(model, audio, words, language, duration, check, progress, *, batch_size=1):
     """Retry short windows without VAD, preserving the initial transcript."""
-    candidates=[]
+    candidates=[]; windows=[]
     for sample in range(0,len(audio),3*16000):
         check()
         start=round(sample/16);end=min(duration,start+4000)
@@ -127,17 +136,34 @@ def recover_short_speech(model, audio, words, language, duration, check, progres
         if max(b[0]-a[1] for a,b in zip(covered,covered[1:]))<750:continue
         window=audio[sample:sample+4*16000]
         if not len(window) or np.max(np.abs(window))<1e-5:continue
-        progress(f'Checking short speech · {start/1000:.1f}–{end/1000:.1f}s')
-        segments,_=model.transcribe(window,language=language,task='transcribe',word_timestamps=True,
-            vad_filter=False,condition_on_previous_text=False,beam_size=5,temperature=0)
-        for segment in segments:
+        windows.append((start,end,window))
+    for offset in range(0,len(windows),batch_size):
+        check(); group=windows[offset:offset+batch_size]
+        progress(f'Checking short speech · {group[0][0]/1000:.1f}–{group[-1][1]/1000:.1f}s · {len(group)} window(s)')
+        options=dict(language=language,task='transcribe',word_timestamps=True,
+                     vad_filter=False,condition_on_previous_text=False,beam_size=5,temperature=0)
+        if len(group)==1:
+            segments,_=model.transcribe(group[0][2],**options)
+            located=((group[0],0,segment) for segment in segments)
+        else:
+            # Independent chunks keep overlap context while decoding in one GPU batch.
+            # Their temporary clock is mapped back to each original window below.
+            clips=[]; origins={}; samples=0
+            for window in group:
+                start_seconds=samples/16000; samples+=len(window[2])
+                clips.append(dict(start=start_seconds,end=samples/16000))
+                origins[int(start_seconds*model.frames_per_second)]=(window,start_seconds)
+            segments,_=batched_segments(model,np.concatenate([w[2] for w in group]),
+                                       clip_timestamps=clips,batch_size=len(group),**options)
+            located=((*origins[segment.seek],segment) for segment in segments)
+        for (start,end,_),clock,segment in located:
             check()
             # A second pass should not turn uncertain noise into extra dialogue.
             if (not math.isfinite(segment.avg_logprob) or segment.avg_logprob < -1
                     or not math.isfinite(segment.no_speech_prob) or segment.no_speech_prob > .6):continue
             for word in segment.words or []:
                 if not all(math.isfinite(v) for v in (word.start,word.end,word.probability)):continue
-                a=max(start,round(start+word.start*1000));b=min(end,round(start+word.end*1000))
+                a=max(start,round(start+(word.start-clock)*1000));b=min(end,round(start+(word.end-clock)*1000))
                 if not word.word.strip() or b-a<40 or word.probability<.55:continue
                 # Overlapping windows supply complete words near internal cuts.
                 if start and a<start+150 or end<duration and b>end-150:continue
@@ -149,37 +175,107 @@ def recover_short_speech(model, audio, words, language, duration, check, progres
     return sorted(merged,key=lambda w:w['start_ms'])
 
 
-def transcribe(source, cache, job, check, progress):
-    from .foley import source_stamp
+def speech_key(stamp, options):
+    # Device is an execution preference; changing it must not redo saved speech.
+    return hashlib.sha256(json.dumps([stamp, options.get('speech_model', 'small'), options.get('speech_language', ''),
+        options.get('speech_detection', 'detailed'), EXTRACTOR_VERSION], sort_keys=True).encode()).hexdigest()
+
+
+class SpeechRuntimeError(RuntimeError):
+    pass
+
+
+def release_speech_models(models):
+    try:
+        for model in models.values(): model.model.unload_model()
+    finally: models.clear()
+
+
+def load_cuda_libraries():
+    # CTranslate2's Linux wheels need cuBLAS 12 even alongside CUDA 13 PyTorch.
+    # Load pip's runtime by absolute path; changing LD_LIBRARY_PATH here is too late.
+    if sys.platform != 'linux': return
+    for package, directory, names in [
+        ('nvidia-cublas-cu12','cublas',('libcublasLt.so.12','libcublas.so.12')),
+        ('nvidia-cudnn-cu13','cudnn',('libcudnn.so.9',)),
+        ('nvidia-cudnn-cu12','cudnn',('libcudnn.so.9',)),
+    ]:
+        try: installed=distribution(package)
+        except PackageNotFoundError: continue  # A system CUDA runtime can also provide these.
+        for name in names:
+            ctypes.CDLL(str(installed.locate_file(f'nvidia/{directory}/lib/{name}')),mode=ctypes.RTLD_GLOBAL)
+
+
+def load_speech_model(options, check, progress):
+    device = options.get('speech_device', 'cuda'); name = options.get('speech_model', 'small')
+    check()
+    try:
+        from faster_whisper import WhisperModel
+        if device == 'cuda':
+            import ctranslate2
+            if not ctranslate2.get_cuda_device_count():
+                raise ValueError('CUDA is unavailable. Choose CPU for speech extraction or check the NVIDIA driver.')
+            load_cuda_libraries()
+            offload_local(options, check, progress)
+            progress('Releasing ComfyUI models for GPU speech extraction…')
+            release_comfy()
+        check()
+        compute = 'float16' if device == 'cuda' else 'int8'
+        progress(f'Loading speech model · {name} · {"GPU / FP16" if device == "cuda" else "CPU / int8"} (first use may download weights)…')
+        return WhisperModel(name,device=device,compute_type=compute,cpu_threads=min(8,os.cpu_count() or 1))
+    except InterruptedError: raise
+    except (ImportError, RuntimeError, ValueError, OSError) as error:
+        raise SpeechRuntimeError(f'Cannot prepare speech model on {"GPU" if device == "cuda" else "CPU"}: {error}') from error
+
+
+def prepare_audio(source, check):
     from .foley_media import command, probe
+    info=probe(source,check)
+    if not info['has_audio']: return info,np.empty(0,dtype=np.float32)
+    raw=command(['ffmpeg','-v','error','-i',str(source),'-map','0:a:0','-vn','-af','aresample=16000:async=1:first_pts=0',
+                 '-t',str(info['duration']),'-ac','1','-ar','16000','-f','f32le','pipe:1'],check)
+    return info,np.frombuffer(raw,dtype='<f4').copy()
+
+
+def transcribe(source, cache, job, check, progress, *, models=None, prepared=None):
+    owned = models is None
+    if owned: models = {}
+    try: return _transcribe(source, cache, job, check, progress, models, prepared)
+    finally:
+        if owned: release_speech_models(models)
+
+
+def _transcribe(source, cache, job, check, progress, models, prepared):
+    from .foley import source_stamp
     options = job['settings']; model_name=options.get('speech_model', 'small'); language=options.get('speech_language', '')
     detection=options.get('speech_detection','detailed')
     stamp=source_stamp(source)
-    key=hashlib.sha256(json.dumps([stamp,model_name,language,detection,EXTRACTOR_VERSION],sort_keys=True).encode()).hexdigest()
+    key=speech_key(stamp,options)
     cache=Path(cache); cache.mkdir(parents=True,exist_ok=True); target=cache/('speech-'+key+'.json')
     if target.is_file():
         progress('Reusing cached original word timings.'); check(); return json.loads(target.read_text())
-    info=probe(source,check); duration=round(info['duration']*1000)
+    progress('Reading the original soundtrack…' if prepared is None else 'Using preloaded original soundtrack…')
+    info,audio=prepare_audio(source,check) if prepared is None else prepared
+    duration=round(info['duration']*1000)
     result=dict(id=key,source=stamp,model=model_name,language=language,detection=detection,
                 extractor_version=EXTRACTOR_VERSION,duration_ms=duration,lines=[],words=[])
     if not info['has_audio']:
-        result['note']='This video has no original audio track.'; atomic_json(target,result); return result
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as error:
-        raise ValueError('Original speech extraction needs faster-whisper in the ComfyUI Python environment.') from error
-    progress('Reading the original soundtrack…')
-    raw=command(['ffmpeg','-v','error','-i',str(source),'-map','0:a:0','-vn','-af','aresample=16000:async=1:first_pts=0',
-                 '-t',str(info['duration']),'-ac','1','-ar','16000','-f','f32le','pipe:1'],check)
-    audio=np.frombuffer(raw,dtype='<f4').copy()
+        result.update(audio_status='no_audio',note='This video has no original audio track.'); atomic_json(target,result); return result
     if not len(audio) or np.max(np.abs(audio)) < 1e-5:
-        result['note']='No audible speech found in the original soundtrack.'; atomic_json(target,result); return result
-    progress('Loading local speech model · '+model_name+' (first use may download its weights)…'); check()
-    # CPU int8 shares no VRAM with H3; execution still belongs to the native queue.
-    model=WhisperModel(model_name,device='cpu',compute_type='int8',cpu_threads=min(8,os.cpu_count() or 1))
+        result.update(audio_status='no_speech',note='No audible speech found in the original soundtrack.'); atomic_json(target,result); return result
+    device=options.get('speech_device','cuda'); model_key=(model_name,device)
+    model=models.get(model_key)
+    if model is None:
+        model=load_speech_model(options,check,progress)
+        models[model_key]=model
+    else: progress(f'Reusing speech model · {model_name} · {"GPU" if device == "cuda" else "CPU"}')
+    result.update(device=device,compute_type='float16' if device=='cuda' else 'int8')
+    batch_size=options.get('speech_batch_size',4) if device=='cuda' else 1
+    result['batch_size']=batch_size
     try:
         check()
-        segments, detected=model.transcribe(audio,language=language or None,task='transcribe',word_timestamps=True,
+        transcriber=(lambda audio,**kw:batched_segments(model,audio,batch_size=batch_size,**kw)) if batch_size>1 else model.transcribe
+        segments, detected=transcriber(audio,language=language or None,task='transcribe',word_timestamps=True,
             vad_filter=True,vad_parameters={'min_silence_duration_ms':350},condition_on_previous_text=False,beam_size=5)
         result['language']=detected.language
         previous=0
@@ -193,7 +289,9 @@ def transcribe(source, cache, job, check, progress):
                 words.append(dict(text=word.word,start_ms=a,end_ms=b,probability=round(word.probability,4))); previous=b
             result['words'].extend(words)
         if detection=='detailed':
-            result['words']=recover_short_speech(model,audio,result['words'],result['language'],duration,check,progress)
+            result['words']=recover_short_speech(model,audio,result['words'],result['language'],duration,check,progress,batch_size=batch_size)
+    except RuntimeError as error:
+        raise SpeechRuntimeError(f'Speech inference failed on {"GPU" if device == "cuda" else "CPU"}: {error}') from error
     finally:
         del model
     check()
@@ -209,8 +307,10 @@ def transcribe(source, cache, job, check, progress):
         group.append(word)
         if re.search(r'[.!?。！？][”"\']?$',word['text']):finish()
     finish()
+    result['audio_status']='speech' if result['words'] else 'no_speech'
     result['recovered_words']=sum(bool(w.get('recovered')) for w in result['words'])
     result['note']='Review recognition and timing before use; word boundaries are estimates.' if result['words'] else 'No intelligible speech detected. Non-verbal sounds have no word timings.'
     if result['recovered_words']:result['note']=f'Short-speech pass added {result["recovered_words"]} words. '+result['note']
+    if source_stamp(source)!=stamp:raise ValueError('The video changed during speech extraction; retry with the current source.')
     atomic_json(target,result)
     return result

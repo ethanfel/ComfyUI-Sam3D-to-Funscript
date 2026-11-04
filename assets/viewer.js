@@ -1,20 +1,29 @@
 import {AXES, SUFFIX, evaluate, rebuildAxis, roundEven, makeZip, validateReference, referenceAgreement, motionForAxis, autoFitAxis, fitComponentAxis, bodyFrame, invertAxis, axisValue, reduceActions, clampActions} from "./curve.mjs";
-import {initializeTimeline, trackLabel, processingTrackState, latestTrack, recreatedTrackChoices, missingLatestSources, defaultTrackSource, restoreLatestTracks, visibleTrackRanges, sourceChoices, sourceProject, newTrack, assignTrack, trackProject, editProject, mainPoseProject, timelineState, restoreTimeline, trackCoverage, boundedSelection, sceneCutTimes, fitSelectionTrack, copyTrackToMain, trackCopyAxes, selectionTrack, selectionProblem, reductionBoundaries, motionSections, sectionAt} from "./timeline.mjs";
+import {initializeTimeline, trackLabel, processingTrackState, latestTrack, recreatedTrackChoices, missingLatestSources, defaultTrackSource, restoreLatestTracks, visibleTrackRanges, sourceChoices, sourceProject, newTrack, assignTrack, trackProject, editProject, mainPoseProject, timelineState, restoreTimeline, trackCoverage, boundedSelection, sceneCutTimes, fitSelectionTrack, copyTrackToMain, trackCopyAxes, selectionTrack, selectionProblem, reductionBoundaries, normalizationBoundaries, motionSections, sectionAt, audioSyncRegions} from "./timeline.mjs";
 import {timelineView, zoomView, panView, followView, sliderSpan, spanSlider, formatTime, rulerTicks, visibleRange, displayIndices} from "./viewport.mjs";
 import {cutIndex, neighboringCut, cutSideRange} from "./cut-markers.mjs";
-import {smoothActions, normalizeStrokes} from "./curve-edit.mjs";
-import {PATTERNS, RHYTHM_PATTERNS, rhythmValue, generatePattern, continuePattern, rememberPattern, patternRemovalProblem, removePattern} from "./patterns.mjs";
+import {smoothActions, normalizeStrokes, deleteSelectedPoints} from "./curve-edit.mjs";
+import {PATTERNS, RHYTHM_PATTERNS, rhythmValue, generatePattern, continuePattern, rememberPattern, patternRemovalProblem, removePattern, trackingGaps, heldTrackingGaps, repairTrackingGaps, repairSelectedMotion} from "./patterns.mjs";
 import {editorSession, sameVideoSource} from "./editor-session.mjs";
 import {DEVICE_INFO, buildDeviceWireframe, projectWireframe, drawDeviceWireframe} from "./device-previews/device-wireframes.mjs";
 import {DEVICE_PROFILES, deviceSettings, buildDeviceOutput, deviceOutputFiles} from "./device-output.mjs";
-import {originalPixel, previewMediaTime, previewTimelineTime} from "./video-preview.mjs";
+import {originalPixel, previewMediaTime, previewTimelineTime, linkedPlayhead} from "./video-preview.mjs";
 import {decodeBeatAudio, analyzeBeatAudio} from "./audio-analysis.mjs";
 import {BEAT_SHAPES, BEAT_CATALOG, BEAT_SOUNDS, assignBeatSounds, beatShapeValue, beatGrid, beatClicksWav, generateBeatSection, insertBeatSection, beatSectionBlocks, savedBeatSelection, editBeatSections} from "./audio-patterns.mjs";
 import {audioLane} from "./audio-lane.mjs";
 
 const $ = id => document.getElementById(id), video = $("video");
+const selectionTools=$("selectionTools");
+document.body.append(selectionTools);
 const trackName = track => trackLabel(project,track);
 const trackDescription = track => [trackName(track),processingTrackState(project,track)].filter(Boolean).join(" · ");
+function correctionDetails(review) {
+    if(review?.accepted!==true)return '';
+    const proposal=review.proposal??{};
+    if(proposal.retry)return 'Tracking retried';
+    return [proposal.invert?'Inverted':'',proposal.remove_drift?'Drift removed':'',
+        proposal.gain>1?`Range +${Math.round((proposal.gain-1)*100)}%`:''].filter(Boolean).join(' · ')||'Automatic correction applied';
+}
 const COLORS = ["#75e2ba", "#dcadfa", "#78baf7", "#ffc07d"];
 const EDGES = [[5,6],[5,7],[7,62],[6,8],[8,41],[5,9],[6,10],[9,10],[9,11],[11,13],[10,12],[12,14],[0,5],[0,6]];
 const ANCHORS = {pelvis:[9,10],chest:[5,6],nose:[0],left_wrist:[62],right_wrist:[41]};
@@ -26,6 +35,7 @@ let comparisonRevision=0, comparisonCache=null;
 let deviceOutputCache=null;
 let patternDraft=null, patternTimer=null;
 let reductionDraft=null, normalizationDraft=null;
+let normalizationMode='drift';
 let sceneCuts=[],cutLoading=false,selectedCut=null;
 let view = timelineView(1), scrollPosition = 0;
 const curveLayers = new WeakMap();
@@ -528,6 +538,7 @@ function install(data, keepPlayback=false, output=null) {
     currentMs=keepPlayback?previousMs:data.times_ms[0]; buildTracks(); selectionControls(); controls(); deviceOutputControls(); render(); status("Project loaded · choose the matching source video");
     restoreWideLayout(data);restoreDeviceLayout(data);
     if(output&&(!keepPlayback||!hadVideo))loadPreviewVideo();
+    restoreLinkedPlayhead();
     loadVideoComparison(data,output);
     refreshSceneCuts();
     try{window.parent.s3fFolderViewerReady?.(window);}catch{/* Standalone viewer. */}
@@ -557,7 +568,9 @@ async function refreshSceneCuts() {
             if(owner?state.editor_session!==owner:state.project!==videoOutput)continue;
             const scan=state.scene_cuts?.source_id===state.info.source_id?state.scene_cuts:null;
             const changed=JSON.stringify(data.metadata.scene_cuts??null)!==JSON.stringify(scan);
-            data.metadata.processing_timeline={...data.metadata.processing_timeline,session:id};
+            // A source snapshot may share this metadata object. The workspace
+            // link belongs to the editor, not to its saved detection sources.
+            data.metadata={...data.metadata,processing_timeline:{...data.metadata.processing_timeline,session:id}};
             if(changed){
                 if(scan)data.metadata.scene_cuts=scan;else delete data.metadata.scene_cuts;
                 sceneCuts=sceneCutTimes(data);session?.changed();render();
@@ -693,6 +706,13 @@ function controls() {
     const main=project.timeline.main[$("axis").value];
     $("mainDescription").textContent=main.assembled?`${main.regions.length} source sections · device preview and exports follow main`:"Device preview and exported scripts follow this track";
     if(project.metadata.manual_only)$("mainDescription").textContent='Audio and manual patterns · device preview and exports follow Main';
+    const sourceIds=new Set(main.assembled?main.regions.filter(r=>r.axis==='L0'&&r.end>r.start).map(r=>r.source):$('axis').value==='L0'?[main.source]:[]);
+    const corrections=project.timeline.sources.filter(s=>sourceIds.has(s.id)).flatMap(s=>{
+        const details=correctionDetails(s.data.metadata.motion_review);
+        return details?[`${s.data.metadata.processing_region?.name||s.label}: ${details}`]:[];
+    });
+    $('mainCorrection').hidden=!corrections.length;
+    $('mainCorrection').title=[...corrections,'Review the corrected sections against the video.'].join('\n');
     selectionControls();
     sectionControls();
 }
@@ -712,6 +732,31 @@ function selectLane(id) {
     if(selectedCut&&selectedCut.id!==id)closeSceneCut();
     if(id!=='main')sectionPreferences=[id,...sectionPreferences.filter(choice=>choice!==id)];
     project.timeline.active=id;controls();render();session?.changed();
+}
+function repairableGaps(track) {
+    if(!track||track.locked||track.axis!=='L0')return [];
+    const data=trackProject(project,track);
+    if(!data.metadata.image_motion)return [];
+    const bounds=trackCoverage(project,track),selection=project.timeline.selection;
+    const scope=project.timeline.selection_lane===track.id&&selection[1]>selection[0]?selection:bounds;
+    const gaps=trackingGaps(data.times_ms,data.valid,data.segments,{bounds,
+        cuts:[...sceneCutTimes(project),...sceneCuts],inferred:data.metadata.image_motion.inferred_ranges||[]})
+        .filter(g=>g.start>=scope[0]&&g.end<=scope[1]);
+    return heldTrackingGaps(data.scripts[track.axis].actions,gaps,track.patterns);
+}
+function repairTrack(track) {
+    const gaps=repairableGaps(track);if(!gaps.length)return;
+    try{
+        const data=trackProject(project,track),axis=track.axis;
+        const result=repairTrackingGaps(data.scripts[axis].actions,gaps);
+        if(!result.repaired.length){status('No gaps repaired: '+result.skipped.map(g=>g.reason).join(' '));return;}
+        selectLane(track.id);record();
+        for(const gap of result.repaired)track.patterns=rememberPattern(track.patterns||[],data.scripts[axis].actions,gap.start,gap.end,'Repaired tracking gap');
+        data.scripts[axis]={...data.scripts[axis],actions:result.actions};delete data.metrics?.[axis];
+        commitSelected(data,axis,track);discardPattern();discardReduction();discardNormalization();
+        buildTracks();dirty();controls();render();
+        status(`Repaired ${result.repaired.length} tracking gap${result.repaired.length===1?'':'s'}${result.skipped.length?` · ${result.skipped.length} left unchanged`:''}. Estimated motion: review, then copy to Main. Undo restores the curve.`);
+    }catch(error){status(error.message);}
 }
 function collapseLane(row, collapsed) {
     row.classList.toggle("collapsed",collapsed);
@@ -748,9 +793,15 @@ function selectionControls() {
         const source=tracks.get(row.dataset.track),button=row.querySelector(".copy-selection");
         const reason=selectionProblem(project,source);button.disabled=!!reason;button.title=reason||describe(source);
         const label="Copy selection · all axes";if(button.textContent!==label)button.textContent=label;
+        const repair=row.querySelector('.repair-gaps'),gaps=repairableGaps(source);
+        repair.disabled=!gaps.length;repair.hidden=!sourceProject(project,source.source).metadata.image_motion||source.axis!=='L0';
+        repair.title=source.locked?'Unlock this curve before repairing gaps.':gaps.length?
+            `Repair ${gaps.length} recorded tracking loss${gaps.length===1?'':'es'} using nearby rhythm or a short local motion bridge. Complete gaps inside the selected range, or the whole track if no range is selected. Undo restores the curve.`:
+            'No unrepaired held tracking gaps in this range. Select the whole gap, including its observed endpoints.';
     }
 }
 function setSelection(start,end) {
+    $("selectionToolStatus").textContent="Delete connects the remaining points; Repair previews nearby motion.";
     discardPattern("Range changed. Preview before applying.");
     project.timeline.selection_lane=project.timeline.active;
     project.timeline.selection=boundedSelection(project,start,end);
@@ -792,10 +843,14 @@ function buildTracks() {
         range.title="Select exactly this source's available range";
         range.onclick=()=>{selectLane(track.id);setSelection(...trackCoverage(project,track));};
         const badge=document.createElement("span");badge.className="copy-source-badge";badge.textContent="Copy source";
+        const repair=document.createElement('button');repair.className='repair-gaps';repair.textContent='Repair gaps';repair.onclick=()=>repairTrack(track);
         for(const input of [name,source,axis,remove])input.disabled=!!track.locked;
         const result=document.createElement("span");result.className="track-result";result.textContent=processingTrackState(project,track);result.hidden=!result.textContent;result.dataset.current=String(result.textContent==='Latest detection');
         result.title=result.textContent==='Previous detection'?'An older result kept for your edits. Use Show latest detection to review the rebuilt zone.':'The latest result from the current processing plan.';
-        head.append(collapse,select,lock,name,result,sourceSettings,axisLabel,range,copy,badge,remove);
+        head.append(collapse,select,lock,name,result,sourceSettings,axisLabel,range,repair,copy,badge,remove);
+        if(track.patterns?.some(p=>p.name==='Repaired tracking gap')){const flag=document.createElement('span');flag.className='curve-correction';flag.textContent='Gaps repaired · Review';flag.title='Estimated from surrounding motion. Original tracking-loss shading is retained.';repair.after(flag);}
+        const correction=track.axis==='L0'?correctionDetails(sourceProject(project,track.source).metadata.motion_review):'';
+        if(correction){const flag=document.createElement('span');flag.className='curve-correction';flag.textContent='Auto-corrected · Review';flag.title=`${correction}\nReview this curve against the video.`;result.after(flag);}
         const candidate=sourceProject(project,track.source).metadata.automatic_candidate;
         if(candidate){const review=document.createElement('span');review.className='automatic-review';review.textContent=candidate.review.length?'Needs review':'Auto candidate';review.title=candidate.review.join(' · ')||'Suggested from crop coverage and usable movement. Review the pose and curve before keeping it.';head.append(review);}
         if(track.window){const scope=document.createElement("span");scope.className="track-scope";scope.textContent=`${track.window.map(t=>(t/1000).toFixed(3)).join("–")} s · local fit`;head.append(scope);}
@@ -816,7 +871,7 @@ function sectionControls() {
     sectionBlocks=motionSections(visibleRanges,preferred);
     $('tracks').classList.toggle('sections-view',compact);
     document.body.classList.toggle('source-sections',compact);
-    $('sectionControls').hidden=!compact;$('sectionLane').hidden=!compact||!tracks.length;
+    $('sectionControls').hidden=!compact;$('sectionLane').hidden=!compact||(!tracks.length&&!audioSyncRegions(project).length);
     for(const row of $('tracks').children)row.classList.toggle('section-current',row.dataset.track===current?.id);
     const grouped=new Map();
     for(const r of visibleRanges){const key=`${r.start}:${r.end}`,old=grouped.get(key);
@@ -882,7 +937,8 @@ function drawSections() {
     const scale=sourceScale(visible.map(b=>{const t=tracks.get(b.id);return sourceExtent(t.curve_actions??t.script.actions);}));
     curveScales.set(canvas,scale);
     const x=t=>42+(t-bounds[0])/(bounds[1]-bounds[0])*(w-54),y=p=>h-25-(p-scale[0])/(scale[1]-scale[0])*(h-40);
-    const labelKey=JSON.stringify([bounds,w,visible,project.timeline.active,visible.map(b=>[trackDescription(tracks.get(b.id)),tracks.get(b.id).axis,tracks.get(b.id).locked])]);
+    const audioZones=audioSyncRegions(project).filter(r=>r.end_ms>bounds[0]&&r.start_ms<bounds[1]);
+    const labelKey=JSON.stringify([bounds,w,visible,audioZones,project.timeline.active,visible.map(b=>[trackDescription(tracks.get(b.id)),tracks.get(b.id).axis,tracks.get(b.id).locked])]);
     if(labelKey!==sectionLabelKey){
         sectionLabelKey=labelKey;$('sectionLabels').replaceChildren();
         for(const block of visible){
@@ -894,6 +950,13 @@ function drawSections() {
             button.style.left=`${left}px`;button.style.width=`${Math.max(1,right-left)}px`;
             button.setAttribute('aria-pressed',String(project.timeline.active===track.id));
             button.onclick=()=>chooseSection(track.id);$('sectionLabels').append(button);
+        }
+        for(const region of audioZones){
+            const label=document.createElement('span'),left=Math.max(42,x(region.start_ms)),right=Math.min(w-12,x(region.end_ms));
+            label.className='section-block audio-sync-zone';label.textContent='Audio sync';
+            label.title=`Audio sync · ${formatTime(region.start_ms,3)}–${formatTime(region.end_ms,3)} · No tracking; fill later`;
+            label.style.left=`${left}px`;label.style.width=`${Math.max(1,right-left)}px`;
+            $('sectionLabels').append(label);
         }
     }
     if(collapsed)return;
@@ -912,6 +975,7 @@ function drawSections() {
         ctx.strokeStyle=track.id===project.timeline.active?'#75e2ba':'#4b677d';ctx.lineWidth=1;
         ctx.strokeRect(left+.5,10.5,Math.max(0,right-left-1),h-36);
     }
+    drawAudioSync(ctx,w,h);
     // One shared ruler and cut guide, including unprocessed gaps.
     ctx.font='11px system-ui';ctx.fillStyle='#8197ab';
     for(const p of curveTicks(scale))ctx.fillText(p,9,y(p)+4);
@@ -1029,6 +1093,19 @@ function drawRobot() {
     $("deviceReach").hidden=frame.reachable!==false;
     $("deviceReach").textContent=frame.reachable===false?"Outside schematic linkage reach · dashed coral rods":"";
 }
+function drawAudioSync(ctx,w,h) {
+    const x=t=>42+(t-bounds[0])/(bounds[1]-bounds[0])*(w-54);
+    ctx.save();ctx.font='11px system-ui';
+    for(const region of audioSyncRegions(project)){
+        const left=Math.max(42,x(region.start_ms)),right=Math.min(w-12,x(region.end_ms));
+        if(right<=left)continue;
+        ctx.fillStyle='#547d9f33';ctx.fillRect(left,10,right-left,h-35);
+        ctx.fillStyle='#82b9d4';ctx.fillRect(left,10,right-left,3);
+        ctx.save();ctx.beginPath();ctx.rect(left,14,right-left,18);ctx.clip();
+        ctx.fillStyle='#dcf1ff';ctx.fillText('Audio sync',left+5,27);ctx.restore();
+    }
+    ctx.restore();
+}
 function drawCurve(canvas, data, axis, isMain, active, window, size, sharedScale) {
     const [ctx,w,h]=resize(canvas,size),composed=isMain&&project.timeline.main[axis].assembled;
     const actions=data.scripts[axis].actions,s=data.config.axis_settings[axis],color=isMain?"#75e2ba":"#78baf7";
@@ -1107,6 +1184,7 @@ function drawCurve(canvas, data, axis, isMain, active, window, size, sharedScale
         layer={key,data,actions,surface,source,clipped:count?clipped/count*100:0,referenceLabel};curveLayers.set(canvas,layer);
     }
     ctx.drawImage(layer.surface,0,0,layer.surface.width,layer.surface.height,0,0,w,h);
+    if(isMain)drawAudioSync(ctx,w,h);
     if(isMain){
         ctx.save();ctx.beginPath();ctx.rect(42,0,w-54,h-25);ctx.clip();
         for(const issue of folderIssues){if(issue.end_ms<bounds[0]||issue.start_ms>bounds[1])continue;
@@ -1171,6 +1249,11 @@ function render() {
     if(!video.paused&&view.follow&&!dragging)view=followView(project.metadata.duration_ms,view,currentMs);
     navigationControls();renderSceneCutActions();
     $("sceneCutCount").textContent=sceneCuts.length?`${sceneCuts.length} cuts`:"";
+    const audioZones=audioSyncRegions(project);
+    $('mainAudioSync').hidden=!audioZones.length;
+    $('mainAudioSync').textContent=`Audio sync · ${audioZones.length} ${audioZones.length===1?'zone':'zones'}`;
+    $('mainAudioSync').title=audioZones.map(r=>`${formatTime(r.start_ms,3)}–${formatTime(r.end_ms,3)}`).join(' · ');
+    $('curve').setAttribute('aria-label',`Main export timeline${audioZones.length?' · Audio sync: '+$('mainAudioSync').title:''}`);
     $("showSceneCuts").parentElement.title=sceneCuts.length?"Detected scene cuts · click a diamond for In / Out and shot selection":"Detect cuts in the connected processing timeline to show them here";
     drawRobot();
     const mainContext=editProject(project,outputAxis,"main");
@@ -1185,7 +1268,7 @@ function render() {
     beats.render();
 }
 function updateVideoTime(seconds){
-    if(mediaLoading||!project||!video.getAttribute("src")||!video.readyState)return;
+    if(mediaLoading||video.seeking||!project||!video.getAttribute("src")||!video.readyState)return;
     if(enforcePlaybackRange(seconds))return;
     const time=previewTimelineTime(seconds,videoVariant,videoMapping,project.metadata.source_origin_ms||0),end=project.metadata.duration_ms;
     if(videoVariant==="original"&&(time<-.5||time>end+.5)){
@@ -1194,7 +1277,12 @@ function updateVideoTime(seconds){
         video.currentTime=previewMediaTime(currentMs,videoVariant,videoMapping,project.metadata.source_origin_ms||0);
     }else currentMs=time;
 }
-function frameCallback(_,metadata){updateVideoTime(metadata.mediaTime);render();video.requestVideoFrameCallback(frameCallback);}
+function frameCallback(_,metadata){
+    // A paused seek can still deliver the previous decoded frame. The seeked
+    // event owns that position; a late frame must not undo a curve click.
+    if(!video.paused)updateVideoTime(metadata.mediaTime);
+    render();video.requestVideoFrameCallback(frameCallback);
+}
 if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(frameCallback);
 video.addEventListener("timeupdate",()=>{if(!video.requestVideoFrameCallback||video.paused){updateVideoTime(video.currentTime);render();}});
 video.addEventListener("seeked",()=>{updateVideoTime(video.currentTime);if(project&&view.follow&&!dragging)view=followView(project.metadata.duration_ms,view,currentMs);render();});
@@ -1279,10 +1367,25 @@ function pointer(event,canvas){
 }
 function nearest(event,canvas,actions){
     const a=pointer(event,canvas),rect=canvas.getBoundingClientRect(),[first,stop]=visibleRange(actions.length,i=>actions[i].at,...bounds);
-    if(stop-first>(rect.width-54)/4)return -1;
-    for(let i=first;i<stop;i++){const p=actions[i];if(Math.hypot((p.at-a.at)/(bounds[1]-bounds[0])*(rect.width-54),(p.pos-a.pos)/((curveScales.get(canvas)??[0,100])[1]-(curveScales.get(canvas)??[0,100])[0])*(rect.height-40))<9)return i;}return -1;
+    let closest=-1,distance=9;
+    for(let i=first;i<stop;i++){
+        const p=actions[i],d=Math.hypot((p.at-a.at)/(bounds[1]-bounds[0])*(rect.width-54),(p.pos-a.pos)/((curveScales.get(canvas)??[0,100])[1]-(curveScales.get(canvas)??[0,100])[0])*(rect.height-40));
+        if(d<distance){closest=i;distance=d;}
+    }
+    return closest;
 }
 function seek(time){currentMs=time;if(video.readyState&&!mediaLoading)video.currentTime=previewMediaTime(time,videoVariant,videoMapping,project.metadata.source_origin_ms||0);render();}
+const restoreLinkedPlayhead=linkedPlayhead({
+    read:()=>project?{source:project.metadata.source,time_ms:currentMs,
+        editor:new URLSearchParams(location.search).get('session'),
+        timeline:new URLSearchParams(location.search).get('timeline')||project.metadata.processing_timeline?.session}:null,
+    seek:time=>{
+        video.pause();playingSelection=false;
+        const at=Math.max(0,Math.min(project.metadata.duration_ms,time));
+        view=followView(project.metadata.duration_ms,view,at);
+        seek(at);
+    },
+});
 window.s3fFolderSelectRange=(start,end,{play=false,track=null}={})=>{
     if(!project)return false;
     selectLane(track&&project.timeline.tracks.some(t=>t.id===track)?track:'main');
@@ -1354,6 +1457,67 @@ function bindCurve(canvas,target){
     canvas.addEventListener("contextmenu",event=>{event.preventDefault();if(!project||!resolve(event)||!$("editPoints").checked||locked(id))return;selectLane(id);const list=actions(),i=nearest(event,canvas,list);if(i>=0&&list.length>1){record();list.splice(i,1);dirty();render();}});
 }
 $("editPoints").onchange=()=>{dragging=null;document.body.classList.toggle("editing-points",$("editPoints").checked);};
+function activeCurveCanvas() {
+    if(project.timeline.active==='main')return $('curve');
+    if($('sourceLayout').value==='sections')return $('sectionCurve');
+    return [...$('tracks').children].find(row=>row.dataset.track===project.timeline.active)?.querySelector('canvas');
+}
+function selectionToolControls() {
+    if(!project)return;
+    const {data,axis,track}=selected(),[start,end]=project.timeline.selection;
+    const scope=track?trackCoverage(project,track):[0,roundEven(project.metadata.duration_ms)];
+    const valid=end>start&&start>=scope[0]&&end<=scope[1]&&project.timeline.selection_lane===project.timeline.active;
+    const canvas=activeCurveCanvas(),rect=canvas?.getBoundingClientRect();
+    const list=track&&$('sourceLayout').value==='rows'?$('tracks').getBoundingClientRect():null;
+    const top=Math.max(0,rect?.top??0,list?.top??0),bottom=Math.min(innerHeight,rect?.bottom??0,list?.bottom??innerHeight);
+    selectionTools.hidden=!valid||!canvas?.offsetParent||bottom-top<20;
+    const actions=data.scripts[axis].actions;
+    const count=valid?actions.filter((p,i)=>i>0&&i<actions.length-1&&p.at>=start&&p.at<=end).length:0;
+    $('selectionToolTarget').textContent=`${trackName(track)||'Main'} · ${axis} · ${(start/1000).toFixed(3)}–${(end/1000).toFixed(3)} s`;
+    $('deleteSelectedPoints').disabled=locked()||!count;
+    $('deleteSelectedPoints').textContent=`Delete selected points${count?` · ${count}`:''}`;
+    $('repairSelection').disabled=locked()||!valid;
+    $('applySelectionRepair').hidden=$('cancelSelectionRepair').hidden=!patternDraft?.repair;
+    $('applySelectionRepair').disabled=locked()||!valid||!patternDraft?.repair;
+    $('undoSelectionEdit').disabled=!history.length;
+    if(!selectionTools.hidden){
+        selectionTools.style.width=Math.min(rect.width,innerWidth-24)+'px';
+        selectionTools.style.left=Math.max(12,Math.min(rect.left,innerWidth-selectionTools.offsetWidth-12))+'px';
+        selectionTools.style.top=Math.max(12,Math.min(bottom+4,innerHeight-selectionTools.offsetHeight-12))+'px';
+    }
+}
+$('deleteSelectedPoints').onclick=()=>{
+    if(!project)return;selectionToolControls();if($('deleteSelectedPoints').disabled)return;
+    const {data,axis,track}=selected(),[start,end]=project.timeline.selection;
+    const result=deleteSelectedPoints(data.scripts[axis].actions,start,end,{unbounded:!!track});
+    if(!result.removed)return;
+    record();data.scripts[axis]={...data.scripts[axis],actions:result.actions};delete data.metrics?.[axis];
+    commitSelected(data,axis,track);discardPattern();discardReduction();discardNormalization();dirty();controls();render();
+    const message=`Deleted ${result.removed} point${result.removed===1?'':'s'} on ${trackName(track)||'Main'} · ${axis}. Remaining points connect with a straight line. Undo restores them.`;
+    $('selectionToolStatus').textContent=message;status(message);activeCurveCanvas()?.focus({preventScroll:true});
+};
+$('repairSelection').onclick=()=>{
+    if(!project)return;selectionToolControls();if($('repairSelection').disabled)return;
+    discardPattern();discardReduction();discardNormalization();
+    try {
+        const {data,axis,track}=selected(),[start,end]=project.timeline.selection;
+        const scope=track?trackCoverage(project,track):[0,roundEven(project.metadata.duration_ms)];
+        const cuts=[...sceneCutTimes(project),...sceneCuts];
+        for(let i=1;i<data.times_ms.length;i++)if(data.segments[i]!==data.segments[i-1]||data.times_ms[i]-data.times_ms[i-1]>data.config.max_gap_ms)cuts.push(data.times_ms[i]);
+        if(!track)for(const region of project.timeline.main[axis].regions||[])cuts.push(region.start,region.end);
+        if(cuts.some(at=>at>start&&at<end))throw new Error('Select an error within one section, without crossing a scene cut.');
+        const contextBounds=[Math.max(scope[0],...cuts.filter(at=>at<=start)),Math.min(scope[1],...cuts.filter(at=>at>=end))];
+        const result=repairSelectedMotion(data.scripts[axis].actions,start,end,{contextBounds,unbounded:!!track});
+        patternDraft={...result,key:patternKey()};
+        $('selectionToolStatus').textContent='Pink preview · check the replacement, then Apply repair. Cancel leaves the curve unchanged.';
+        $('patternStatus').textContent=result.summary;
+        render();
+    }catch(error){$('selectionToolStatus').textContent=error.message;render();}
+};
+$('applySelectionRepair').onclick=()=>{if(patternDraft?.repair)$('applyPattern').click();};
+$('cancelSelectionRepair').onclick=()=>{discardPattern();$('selectionToolStatus').textContent='Preview cancelled. The curve is unchanged.';render();};
+$('undoSelectionEdit').onclick=()=>{$('undo').click();$('selectionToolStatus').textContent='Undid the last edit.';};
+$('closeSelectionTools').onclick=()=>{if(project)setSelection(currentMs,currentMs);};
 $("smoothSelection").onclick=()=>{
     if(!project||locked()||$("smoothSelection").disabled)return;
     try{
@@ -1368,7 +1532,7 @@ function normalizationOptions() {
     const {data,axis,track}=selected(),list=data.scripts[axis].actions;
     const coverage=track?trackCoverage(project,track):[list[0].at,list.at(-1).at];
     const [start,end]=$('normalizationScope').value==='whole'?coverage:project.timeline.selection;
-    return {start,end,mode:$('normalizationMode').value,low:$('normalizationLow').valueAsNumber,high:$('normalizationHigh').valueAsNumber,
+    return {start,end,mode:normalizationMode,low:$('normalizationLow').valueAsNumber,high:$('normalizationHigh').valueAsNumber,
         strength:$('normalizationStrength').valueAsNumber/100,minSwing:$('normalizationMinSwing').valueAsNumber};
 }
 function normalizationKey() {
@@ -1384,29 +1548,32 @@ function normalizationControls() {
     const valid=options.end>options.start&&options.start>=scope[0]&&options.end<=scope[1];
     if(normalizationDraft&&normalizationDraft.key!==normalizationKey())discardNormalization('Curve, range or settings changed. Preview again before applying.');
     const drift=options.mode==='drift';
-    $('normalizationLow').parentElement.hidden=$('normalizationHigh').parentElement.hidden=drift;
     $('normalizationHint').textContent=drift?'Recenter repeated motion around 50 using its surrounding peaks and troughs. Keeps larger and smaller strokes, timing and holds. Range edges stay connected.':
         'Level peaks and troughs into a common range while keeping stroke timing and shape. Preview first; the range edges stay connected.';
-    $('previewNormalization').textContent=drift?'Preview drift removal':'Preview normalization';
     $('applyNormalization').textContent=drift?'Apply drift removal':'Apply normalization';
-    $('previewNormalization').disabled=locked()||!valid||data.scripts[axis].actions.length<4;
+    $('previewDrift').disabled=$('previewNormalization').disabled=locked()||!valid||data.scripts[axis].actions.length<4;
+    $('previewDrift').setAttribute('aria-pressed',String(!!normalizationDraft&&drift));
+    $('previewNormalization').setAttribute('aria-pressed',String(!!normalizationDraft&&!drift));
     $('applyNormalization').disabled=locked()||!normalizationDraft?.changed;
     $('cancelNormalization').disabled=!normalizationDraft;
     $('normalizationTarget').textContent=`${trackName(track)||'Main'} · ${axis}${locked()?' · locked':valid?' · '+($('normalizationScope').value==='whole'?'whole curve':'selected range'):' · select a range within this track'}`;
 }
-$('previewNormalization').onclick=()=>{
+function previewNormalization(mode){
     if(!project)return;normalizationControls();if($('previewNormalization').disabled)return;
     discardPattern();discardReduction();discardNormalization();
+    normalizationMode=mode;saveCleanupPreferences();
     try {
         const {data,axis,track}=selected(),options=normalizationOptions();
-        const result=normalizeStrokes(data.scripts[axis].actions,{...options,unbounded:!!track,protectedTimes:reductionBoundaries(project,track,axis,sceneCuts)});
+        const result=normalizeStrokes(data.scripts[axis].actions,{...options,unbounded:!!track,protectedTimes:normalizationBoundaries(project,track,axis,sceneCuts)});
         normalizationDraft={...result,inside:result.actions.filter(p=>p.at>=result.start&&p.at<=result.end),key:normalizationKey()};
         const effect=options.mode==='drift'?'drift removed around 50 · stroke size variations retained':`${options.low}–${options.high}`;
         $('normalizationStatus').textContent=result.changed?`Gold preview · ${effect} at ${Math.round(options.strength*100)}% strength. Apply changes this curve only; Undo restores it.`:
             result.strokes?'No change with these settings.':options.mode==='drift'?'Need more repeating motion to estimate drift. Select a longer range or lower Minimum stroke.':'No repeating strokes found. Select a longer range or lower Minimum stroke.';
         normalizationControls();render();
     }catch(error){$('normalizationStatus').textContent=error.message;render();}
-};
+}
+$('previewNormalization').onclick=()=>previewNormalization('level');
+$('previewDrift').onclick=()=>previewNormalization('drift');
 $('cancelNormalization').onclick=()=>{discardNormalization('Preview discarded. The curve is unchanged.');render();};
 $('applyNormalization').onclick=()=>{
     if(!project)return;normalizationControls();if($('applyNormalization').disabled)return;
@@ -1417,8 +1584,34 @@ $('applyNormalization').onclick=()=>{
     $('normalizationStatus').textContent=message;status(message);
 };
 for(const input of $('normalizationPanel').querySelectorAll('input,select'))for(const event of ['input','change'])input.addEventListener(event,()=>{
-    discardNormalization('Settings changed. Preview the normalization before applying.');normalizationControls();render();
+    saveCleanupPreferences();discardNormalization('Settings changed. Preview the correction before applying.');normalizationControls();render();
 });
+const cleanupPreferenceKey='s3f-curve-cleanup:1';
+const cleanupInputs=['normalizationScope','normalizationStrength','normalizationMinSwing','normalizationLow','normalizationHigh'];
+function saveCleanupPreferences(){
+    try{localStorage.setItem(cleanupPreferenceKey,JSON.stringify({mode:normalizationMode,open:$('normalizationSettings').open,
+        ...Object.fromEntries(cleanupInputs.map(id=>[id,$(id).value]))}));}catch{/* Keep usable controls without storage. */}
+}
+try{
+    const saved=JSON.parse(localStorage.getItem(cleanupPreferenceKey));
+    if(saved&&typeof saved==='object'){
+        if(['drift','level'].includes(saved.mode))normalizationMode=saved.mode;
+        for(const id of cleanupInputs){const control=$(id),value=saved[id];
+            if(control.tagName==='SELECT'?[...control.options].some(o=>o.value===value):value!=null&&Number.isFinite(Number(value))&&Number(value)>=Number(control.min)&&Number(value)<=Number(control.max))control.value=value;
+        }
+        $('normalizationSettings').open=saved.open===true;
+    }
+}catch{/* Defaults remain usable when browser storage is unavailable. */}
+$('normalizationSettings').ontoggle=saveCleanupPreferences;
+const beatsCollapsedKey='s3f-beats-collapsed:1';
+function collapseBeats(collapsed,persist=true){
+    $('beatBody').hidden=collapsed;$('collapseBeats').setAttribute('aria-expanded',String(!collapsed));
+    $('collapseBeats').textContent=(collapsed?'▸':'▾')+' Beats';
+    if(collapsed)$('beatAudition').pause();
+    if(persist){try{localStorage.setItem(beatsCollapsedKey,JSON.stringify(collapsed));}catch{}render();}
+}
+try{collapseBeats(JSON.parse(localStorage.getItem(beatsCollapsedKey))===true,false);}catch{}
+$('collapseBeats').onclick=()=>collapseBeats(!$('beatBody').hidden);
 
 function reductionOptions() {
     const {data,axis,track}=selected(),list=data.scripts[axis].actions;
@@ -1482,7 +1675,7 @@ function patternOptions() {
         joinMs:$("patternBlendEdges").checked?n("patternJoin"):0,stepMs:n("patternStep")};
 }
 function patternKey() {
-    return project?JSON.stringify([comparisonRevision,project.timeline.active,selected().axis,project.timeline.selection,patternOptions()]):null;
+    return project?JSON.stringify([comparisonRevision,project.timeline.active,selected().axis,project.timeline.selection,patternOptions(),sceneCuts]):null;
 }
 function discardPattern(message="") {
     clearTimeout(patternTimer);patternTimer=null;patternDraft=null;
@@ -1517,6 +1710,7 @@ function patternControls() {
     $("appliedPattern").disabled=!patterns.length;
     const problem=locked()?"Unlock this curve before removing a pattern.":patternRemovalProblem(patterns,$("appliedPattern").value);
     $("removePattern").disabled=!!problem;$("removePattern").title=problem||"Restore this section to its curve before the pattern was applied, including any later point edits within the section.";
+    selectionToolControls();
 }
 function previewPattern() {
     if(!project)return;patternControls();if($("previewPattern").disabled)return;
@@ -1538,11 +1732,11 @@ $("applyPattern").onclick=()=>{
     if(!project)return;patternControls();if($("applyPattern").disabled)return;
     const {data,axis,track}=selected(),draft=patternDraft;
     record();const target=track||project.timeline.main[axis];
-    target.patterns=rememberPattern(target.patterns||[],data.scripts[axis].actions,...project.timeline.selection,$("patternMode").value==="generate"?$("patternShape").value:"Continued motion");
+    target.patterns=rememberPattern(target.patterns||[],data.scripts[axis].actions,...project.timeline.selection,draft.name||($("patternMode").value==="generate"?$("patternShape").value:"Continued motion"));
     data.scripts[axis]={...data.scripts[axis],actions:draft.actions};delete data.metrics?.[axis];
     commitSelected(data,axis,track);discardPattern();dirty();controls();render();
     const message=`Applied to ${trackName(track)||"Main"} · ${axis}. ${draft.summary} Undo restores the previous curve.`;
-    $("patternStatus").textContent=message;status(message);
+    $("patternStatus").textContent=message;$("selectionToolStatus").textContent=message;status(message);
 };
 $("appliedPattern").onchange=()=>{
     if(!project)return;const {axis,track}=selected(),patterns=(track||project.timeline.main[axis]).patterns||[];
@@ -1632,6 +1826,9 @@ document.addEventListener("keydown",event=>{
         }
     }
     if(!project||event.defaultPrevented||event.isComposing||event.ctrlKey||event.metaKey||event.altKey||event.target.isContentEditable||event.target.closest('input,select,textarea,button,[role="textbox"]'))return;
+    if(['Delete','Backspace'].includes(event.key)&&event.target===activeCurveCanvas()){
+        event.preventDefault();if(!event.repeat)$('deleteSelectedPoints').click();return;
+    }
     if(event.code==='Space'||event.key===' '){
         // Other media and interactive controls keep their own Space action.
         if(event.target.closest('audio,summary,a[href],[role="button"]'))return;

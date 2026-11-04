@@ -4,14 +4,14 @@ import {timelineView as baseTimelineView, zoomView as baseZoomView, panView as b
 // updated servers revalidate all editor assets on subsequent loads.
 import {LANES, ANCHORS, DETAILED_ANCHOR_GROUPS, clone, clamp, fraction, bounds, regionById, selectionRange, createRegion, changeRegion, splitRegion, splitAtTime, validateInterval, validateReference, regionRows, isolateSelection,regionFromSelection,overlapsRange,alignEditedBoundaries} from "./processing-timeline-edit.mjs?v=adjacent-edges-1";
 import {cutIndex,neighboringCut,snapCut,shotRange,cutSideRange,visibleCuts} from "./cut-markers.mjs?v=cut-selection-2";
-import {createTimelineLayout,thumbnailCount} from "./timeline-layout.mjs?v=timeline-audit-1";
+import {createTimelineLayout,thumbnailCount} from "./timeline-layout.mjs?v=compact-review-1";
 import {frameClock} from "./frame-clock.mjs";
 import {referenceKeys,withReferenceKeys,addReferenceKey,putReferencePoint,removeReferencePoint,requireReferenceBackend} from "./reference-edit.mjs?v=orientation-1";
-import {timelineOutputURL,timelineRenderCatalog,timelineRenderCurrent,timelineRenderAt,timelineTrackingHealth,trackingFrame,trackingSummary,trackingReason,transformPixel} from "./video-preview.mjs?v=orientation-1";
+import {timelineOutputURL,timelineRenderCatalog,timelineRenderCurrent,timelineRenderAt,timelineTrackingHealth,trackingFrame,trackingSummary,trackingReason,transformPixel,linkedPlayhead} from "./video-preview.mjs?v=playhead-sync-1";
 
-import {trackingResultCurrent,processingScope,planForScope,trackingSplits,flushSplitEditor} from "./processing-state.mjs?v=image-motion-1";
+import {trackingResultCurrent,processingScope,planForScope,trackingSplits,flushSplitEditor} from "./processing-state.mjs?v=split-save-2";
 import {timelineRestore,restoreCandidate} from "./timeline-restore.mjs?v=orientation-1";
-import {subjectEditor,imageMotionEditor} from "./timeline-subject.mjs?v=motion-gaps-1";
+import {subjectEditor,imageMotionEditor,imageTargetSettings,trackingDefault,imageMotionPatch} from "./timeline-subject.mjs?v=compact-review-1";
 import {meshAnchorEditor} from './mesh-anchor.mjs?v=1';
 import {stabilizationSteps,orientationEditor} from './stabilization-steps.mjs?v=orientation-1';
 import {prefillReferenceKey,agreementText} from './reference-mask.mjs';
@@ -23,7 +23,7 @@ const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
 let state, plan, savedPlan, revision, dirty = false, history = [], view, playhead = 0, busy = false;
 let savePromise = null, applyTask = null, applyPending = null, processPending = null, startingOperation = null, pendingState = null, activeId = null;
 let timelineDrag = null, sourceDrag = null, sourceMap = null, renderQueued = false, lastFrame = 0;
-let appliedPlan = null, pollTimer = null, loading = false, thumbTimer = null, thumbnailView = "", conflictingDraft = false;
+let appliedPlan = null, pollTimer = null, loading = false, loadAgain = false, thumbTimer = null, thumbnailView = "", conflictingDraft = false;
 let frames = null, presentedTime = null, frameCuts = [];
 let stateTag = null;
 const editorVisible = () => !document.hidden && (window.parent.s3fFolderEditorVisible?.(window) ?? (!window.frameElement || !!window.frameElement.getClientRects().length));
@@ -177,6 +177,15 @@ function draft() {
     if(prefetching())return;
     try { if (dirty) localStorage.setItem(draftKey, JSON.stringify({revision, plan, base: savedPlan})); else localStorage.removeItem(draftKey); } catch (_) { /* Storage can be disabled; Download plan still works. */ }
 }
+let autosaveTimer;
+function scheduleAutosave(){
+    if(!bridge()?.s3fStandaloneWorkspace||prefetching())return;
+    clearTimeout(autosaveTimer);
+    autosaveTimer=setTimeout(()=>{
+        if(document.activeElement?.matches('input,textarea,select')){if(dirty)scheduleAutosave();return;}
+        if(dirty&&!busy&&!startingOperation&&!conflictingDraft)void window.s3fTimelineApply().catch(()=>{});
+    },700);
+}
 function edit(next, message = "Plan changed · Apply to node to keep it") {
     if (busy||startingOperation) throw new Error("Wait for processing to finish, or cancel it before editing the plan.");
     if (equal(plan, next)) return;
@@ -184,6 +193,7 @@ function edit(next, message = "Plan changed · Apply to node to keep it") {
     plan = next; dirty = !equal(plan, savedPlan); draft();
     feedback("pending", dirty ? "Unapplied edits" : "Plan matches saved settings");
     clearError(); status(message); render();
+    scheduleAutosave();
 }
 function attempt(fn) {
     const control = document.activeElement;
@@ -199,7 +209,7 @@ function updateRegion(patch) {
     const changedBounds=['start_ms','end_ms'].some(k=>patch[k]!==undefined&&patch[k]!==before.region[k]);
     if(before.region.automatic&&patch.method!=='image_motion'&&('anchor' in patch||'person' in patch))patch={...patch,automatic:{...before.region.automatic,suggest:false}};
     if(before.region.automatic&&patch.anchor&&patch.anchor!==before.region.anchor&&patch.additional_anchors===undefined)patch.additional_anchors=[...new Set([before.region.anchor,...(before.region.additional_anchors||[])])].filter(a=>a!==patch.anchor&&a!=='mask_anchor');
-    if(before.region.automatic&&patch.rois)patch={...patch,candidate_people:patch.rois.map((_,i)=>i),automatic:{...(patch.automatic||before.region.automatic),review:[],people:[]}};
+    if(before.region.automatic&&patch.method!=='image_motion'&&patch.rois)patch={...patch,candidate_people:patch.rois.map((_,i)=>i),automatic:{...(patch.automatic||before.region.automatic),review:[],people:[]}};
     const next=changeRegion(plan,before.region.id,patch,state.info,frames);
     const after=regionById(next,before.region.id).region;
     const marks=r=>r.reference?referenceKeys(r.reference).filter(k=>k.points.length).length+(r.reference.point_mask?1:0):(r.mask_anchor?1:0);
@@ -356,6 +366,13 @@ function seek(ms, stop = true) {
     if ($("follow").checked) view = followView(duration(), view, playhead);
     draw(); renderNavigation(); renderTimelines();
 }
+const restoreLinkedPlayhead=linkedPlayhead({
+    read:()=>state&&frames?{source:state.info.source,time_ms:frames.at(activeFrame()),timeline:session,editor:state.editor_session}:null,
+    seek:time=>{
+        view=followView(duration(),view,time);
+        seek(time);
+    },
+});
 async function togglePlay() {
     if (!video.paused||resumePlayback) { pause(); return; }
     clearCut();
@@ -380,7 +397,7 @@ function drawSource() {
     if (!state || !frames) return;
     const editVisible=!$('regionSettingsPane').hidden;
     const tool=editVisible?$('referenceMode').value:'review';
-    $('previewTool').textContent=editVisible&&selected()?.region.method==='image_motion'&&$('imageMotionTool').value!=='review'?'Mark image motion':editVisible&&selected()?.lane==='tracking'&&$('subjectTool').value!=='review'?'Draw person region':editVisible&&selected()?.lane==='tracking'&&$('meshAnchorTool').value!=='review'&&selected().region.anchor==='mask_anchor'?`${$('meshAnchorTool').value} anchor patch`:
+    $('previewTool').textContent=editVisible&&selected()?.region.method==='image_motion'&&$('imageMotionTool').value!=='review'?($('imageMotionTool').value.startsWith('reference')?'Mark reference':'Mark target'):editVisible&&selected()?.lane==='tracking'&&$('subjectTool').value!=='review'?'Draw person region':editVisible&&selected()?.lane==='tracking'&&$('meshAnchorTool').value!=='review'&&selected().region.anchor==='mask_anchor'?`${$('meshAnchorTool').value} anchor patch`:
         editVisible&&selected()?.lane==='stabilization'&&!$('maskStep').hidden&&$('maskTool').value!=='review'?`${$('maskTool').value} stabilization mask`:
         tool==='points'?'Place numbered points':tool==='crop'?'Draw reference crop':'Review';
     renderAnchorPreviewControls();
@@ -498,7 +515,7 @@ function renderNavigation() {
     $('selectedRegionsSummary').title=enabledSelected.map(r=>r.name).join(', ');
     $('processSelected').title=b>a?`Process only ${positionLabel(a)} – ${positionLabel(b)} (exclusive)`:'Mark In and Out first';
     $('processRegions').title=enabledSelected.length?`Process full regions: ${enabledSelected.map(r=>r.name).join(', ')}`:'Select enabled regions first';
-    $("processAutomatic").disabled=busy;$("automaticPeople").disabled=busy;$("automaticStabilization").disabled=busy;
+    $("processAutomatic").disabled=busy;$("automaticMethod").disabled=busy;const directTracking=$("automaticMethod").value==="cotracker";$("automaticPeople").disabled=busy||directTracking;$("automaticStabilization").disabled=busy||directTracking;$("automaticVisionFallback").disabled=busy||directTracking;
     $("detectCuts").disabled=busy||cutEditPending;$("cutSensitivity").disabled=busy;
     $("importCuts").disabled=busy||!!startingOperation||cutImportLoading||cutEditPending;
     $("addCut").disabled=busy||!!startingOperation||cutEditPending||activeFrame()<=frames.first;
@@ -527,6 +544,7 @@ function renderNavigation() {
     }
 }
 function resultState(region,result){
+    if(region.audio_sync)return 'Audio sync · no tracking';
     if(splitResults?.plan!==plan||splitResults?.previous!==savedPlan)splitResults={plan,previous:savedPlan,parents:trackingSplits(savedPlan,plan)};
     const parent=splitResults.parents.get(region.id);
     if(parent&&trackingResultCurrent(parent,processedRegions[parent.id],plan.stabilization)===true)return 'split · apply to retain';
@@ -542,7 +560,7 @@ function resultState(region,result){
 }
 function reportMap() { return new Map((state?.report?.regions || []).map(item => [item.id,item])); }
 function renderTimelines() {
-    if (!state || !plan || !frames) return;
+    if (!state || !plan || !frames || $('timelineBody').hidden) return;
     const [ruler,w,rh] = prepare($("ruler")), ticks = useFrames()?frames.ticks(view.start_ms,view.start_ms+view.span_ms,w):rulerTicks(view.start_ms,view.start_ms+view.span_ms,w,duration());
     const x = t => (t-view.start_ms)/view.span_ms*w;
     ruler.font="10px ui-monospace,monospace";ruler.fillStyle="#a9bece";ruler.strokeStyle="#3c5362";
@@ -566,17 +584,19 @@ function renderTimelines() {
             if(!visible){bar?.remove();continue;}
             if(!bar){bar=document.createElement("button");bar.className="region-bar";bar.type="button";bar.dataset.id=region.id;
                 for(const edge of ["start","end"]){const handle=document.createElement("span");handle.className=`handle ${edge}`;handle.dataset.edge=edge;bar.append(handle);}
-                const title=document.createElement("span");title.className="region-title";const mark=document.createElement("span");mark.className="region-state";bar.append(title,mark);bars.append(bar);
+                const title=document.createElement("span");title.className="region-title";const audio=document.createElement("span");audio.className="region-audio-sync";audio.textContent="Audio sync";const mark=document.createElement("span");mark.className="region-state";bar.append(title,audio,mark);bars.append(bar);
                 bar.onkeydown=event=>{if(event.key==="Enter"){event.preventDefault();selectRegion(region.id,event.ctrlKey||event.metaKey);}};
             }
             const left=(region.start_ms-view.start_ms)/view.span_ms*100,right=(region.end_ms-view.start_ms)/view.span_ms*100;
             bar.style.left=`${Math.max(0,left)}%`;bar.style.width=`${Math.max(.05,Math.min(100,right)-Math.max(0,left))}%`;bar.style.top=`${8+rows.positions.get(region.id)*pitch}px`;bar.style.height=`${Math.min(160,pitch-9)}px`;
             bar.classList.toggle("selected",(plan.selected_ids||[]).includes(region.id));bar.classList.toggle("locked",!!region.locked);bar.classList.toggle("disabled-region",region.enabled===false);
             bar.querySelector(".region-title").textContent=`${region.locked?"🔒 ":""}${region.name}${lane==="tracking"?" · "+region.anchor.replaceAll("_"," ")+(region.additional_anchors?.length?` +${region.additional_anchors.length}`:""):""}`;
+            bar.querySelector(".region-audio-sync").hidden=lane!=="tracking"||!region.audio_sync;
             const result=states.get(region.id),changedBounds=result&&['start_ms','end_ms'].some(key=>result[key]!==undefined&&result[key]!==region[key]);
             const stateLabel=lane==='tracking'?resultState(region,result):result?.state||"";
             bar.querySelector(".region-state").textContent=changedBounds&&stateLabel!=='split · apply to retain'?'needs processing':stateLabel;
             bar.title=`${region.name} · ${positionLabel(region.start_ms)} – ${positionLabel(region.end_ms)} (exclusive)${region.locked?" · Locked":""}`;
+            if(lane==="tracking"&&region.audio_sync)bar.title+=" · Audio sync";
             const rendered=lane==='stabilization'?renderedClips.find(r=>r.id===region.id):null,health=trackingDetails.get(rendered?.url)?.health;
             bar.querySelector('.region-state').dataset.held=String(!!health?.counts.held);
             if(health){bar.querySelector('.region-state').textContent=health.counts.held?`${(health.counts.held/health.total*100).toFixed(0)}% held`:'tracked';bar.title+=' · '+trackingSummary(health);}
@@ -683,8 +703,9 @@ function drawOverview() {
     ctx.strokeStyle="#fff";ctx.beginPath();ctx.moveTo((playhead-low)/d*w,0);ctx.lineTo((playhead-low)/d*w,h);ctx.stroke();
 }
 function renderInspector() {
-    const found=selected();$("regionForm").hidden=!found;$("noRegion").hidden=!!found;$("regionKind").textContent=found?found.lane==="tracking"?(found.region.method==='image_motion'?"Image motion":"SAM3D tracking"):found.region.reference.transform_mode==='orientation'?"Head orientation":"CoTracker3 stabilization":"";
+    const found=selected();$("regionForm").hidden=!found;$("noRegion").hidden=!!found;$("regionKind").textContent=found?found.lane==="tracking"?(found.region.method==='image_motion'?"Image motion":found.region.automatic?.method==='cotracker'?"Auto CoTracker · L0":"SAM3D tracking"):found.region.reference.transform_mode==='orientation'?"Head orientation":"CoTracker3 stabilization":"";
     meshEditor.render();imageMotion.render();
+    $("autoCoTrackerSettings").hidden=!found||found.lane!=="tracking"||found.region.automatic?.method!=="cotracker";
     if(!found)return;
     const {region,lane}=found, disabled=busy||!!startingOperation||!!region.locked;
     $("backToStabilization").hidden=lane!=="tracking"||!regionById(plan,anchorOrigin);
@@ -695,13 +716,15 @@ function renderInspector() {
         }
     }
     const values={regionName:region.name,regionIn:positionValue(region.start_ms),regionOut:positionValue(region.end_ms)};
-    $('automaticRegionReview').hidden=!region.automatic;$('automaticSuggestionLabel').hidden=!region.automatic;
-    if(region.automatic){$('automaticRegionReview').textContent=autoReviews().find(row=>row.region.id===region.id)?.reasons.join(' · ')||'Automatic scene · review the suggested anchor in Motion Studio.';$('automaticSuggestion').checked=region.automatic.suggest;}
+    $('automaticRegionNotes').hidden=!region.automatic;$('automaticSuggestionLabel').hidden=!region.automatic;
+    if(region.automatic){$('automaticRegionReview').textContent=autoReviews().find(row=>row.region.id===region.id)?.reasons.join(' · ')||(region.automatic.method==='cotracker'?'Auto CoTracker · scene-aware relative tracking for L0. Process the whole shot to choose its landmarks.':'Automatic scene · review the suggested anchor in Motion Studio.');$('automaticSuggestion').checked=region.automatic.suggest;}
     if(lane==="tracking")Object.assign(values,{anchor:region.anchor,person:region.person,smoothing:region.smoothing_ms,rois:JSON.stringify(region.rois),axisSettings:JSON.stringify(region.settings||{},null,2)});
     else Object.assign(values,{crop:JSON.stringify(region.reference.crop_xywh),trackingMode:region.reference.tracking_mode||'online',transformMode:region.reference.transform_mode||'translation'});
     for(const [id,value] of Object.entries(values))if(document.activeElement!==$(id))$(id).value=value;
     $("regionEnabled").checked=region.enabled!==false;$("regionLock").textContent=region.locked?"Unlock":"Lock";$("lockNotice").hidden=!region.locked;
-    $("trackingSettings").hidden=lane!=="tracking"||region.method==='image_motion';$("stabilizationSettings").hidden=lane!=="stabilization";
+    $("regionAudioSyncLabel").hidden=lane!=="tracking";$("regionAudioSync").checked=!!region.audio_sync;
+    $("autoCoTrackerReview").textContent=$("automaticRegionReview").textContent;
+    $("trackingSettings").hidden=lane!=="tracking"||region.method==='image_motion'||region.automatic?.method==='cotracker';$("stabilizationSettings").hidden=lane!=="stabilization";
     for(const control of $("regionForm").querySelectorAll("input,textarea,select,button"))control.disabled=disabled;
     for(const id of ["regionLock","regionRange","referenceFirst","cropZoom","referenceKeyframes"])$(id).disabled=busy;
     $("split").disabled=disabled||playhead<=region.start_ms+1||playhead>=region.end_ms-1;
@@ -731,6 +754,8 @@ function renderInspector() {
     // the previously selected lane must not prevent applying this region.
     const inactive=$(lane==='tracking'?'stabilizationSettings':'trackingSettings');
     for(const control of inactive.querySelectorAll('input,textarea,select,button'))control.disabled=true;
+    if(lane==='tracking'&&region.audio_sync)for(const id of ['trackingMethodRow','trackingSettings','imageMotionSettings','imageMotionManual'])
+        for(const control of $(id).querySelectorAll('input,textarea,select,button'))control.disabled=true;
 }
 function filterDetailedAnchors(){
     const terms=$("anchorSearch").value.toLowerCase().replaceAll("_"," ").trim().split(/\s+/).filter(Boolean);let count=0;
@@ -790,6 +815,11 @@ function render() {
     $("cancel").hidden=!busy;$("cancel").disabled=false;
     for(const [id,value] of [["chunkSeconds",plan.chunk_seconds||30],["joinMs",plan.join_ms??200],["gapPolicy",plan.gap_policy||"hold"]])if(document.activeElement!==$(id))$(id).value=value;
 }
+function regionWithDefault(source,lane){
+    const next=regionFromSelection(source,lane,uuid,state.info,frames),r=regionById(next,next.selected_ids[0])?.region;
+    if(lane==='tracking'&&r&&trackingDefault()==='cotracker'&&!source.tracking.some(old=>old.enabled!==false&&overlapsRange(old,r.start_ms,r.end_ms)))Object.assign(r,imageMotionPatch(r.start_ms));
+    return next;
+}
 function addRegion(lane) {
     const [a,b]=selectionRange(plan,state.info),[low,high]=sourceBounds();
     let start=a,end=b;
@@ -798,7 +828,7 @@ function addRegion(lane) {
         else {start=clamp(playhead,low,high-1);end=Math.min(high,start+Math.min(10000,view.span_ms));}
     }
     start=frames.snap(start);end=Math.max(frames.at(frames.containing(start)+1),frames.snap(end,true));
-    const next=regionFromSelection({...plan,selection:[start,end]},lane,uuid,state.info,frames);
+    const next=regionWithDefault({...plan,selection:[start,end]},lane);
     activeId=next.selected_ids[0];edit(next,'Region ready · existing coverage was isolated where necessary');
     showInspectorTab("region");
     if(lane==="stabilization")seek(start);
@@ -943,7 +973,7 @@ $("cutIn").onclick=()=>$("markIn").click();$("cutOut").onclick=()=>$("markOut").
 $("cutBefore").onclick=()=>selectCutSide(-1);$("cutAfter").onclick=()=>selectCutSide(1);
 $("cutRegion").onclick=()=>attempt(()=>{
     if(!cutRangeReady)return;
-    const lane=$("cutRegionLane").value,next=regionFromSelection(plan,lane,uuid,state.info,frames);
+    const lane=$("cutRegionLane").value,next=regionWithDefault(plan,lane);
     activeId=next.selected_ids[0];
     const made=regionById(next,activeId)?.region;
     if(made&&lane==='tracking'&&cutClipName(made.start_ms))made.name=cutClipName(made.start_ms);
@@ -974,6 +1004,7 @@ $("regionForm").onsubmit=event=>event.preventDefault();
 for(const [id,field,convert] of [["regionName","name",String],["anchor","anchor",String],["person","person",Number],["smoothing","smoothing_ms",Number]])$(id).onchange=()=>attempt(()=>updateRegion({[field]:convert($(id).value)}));
 for(const [id,field] of [["regionIn","start_ms"],["regionOut","end_ms"]])$(id).onchange=()=>attempt(()=>updateRegion({[field]:positionTime($(id).value)}));
 $("regionEnabled").onchange=()=>attempt(()=>updateRegion({enabled:$("regionEnabled").checked}));
+$("regionAudioSync").onchange=()=>attempt(()=>updateRegion({audio_sync:$("regionAudioSync").checked}));
 $("regionLock").onclick=()=>attempt(()=>updateRegion({locked:!selected().region.locked}));
 $("regionRange").onclick=()=>{const r=selected()?.region;if(r)setSelection(r.start_ms,r.end_ms);};
 $("rois").onchange=()=>attempt(()=>{
@@ -1097,41 +1128,49 @@ async function jsonResponse(response) {
     if(!response.ok){const error=new Error(data.error?.message||data.error||data.message||`Request failed (${response.status})`);error.status=response.status;throw error;}
     return data;
 }
-async function save() {
+async function save({retryRepairs=false}={}) {
     if(conflictingDraft)throw new Error("This recovered draft is older than the saved plan. Download your edits before loading the latest plan.");
     if(savePromise){await savePromise;if(dirty)return save();return;}
-    if(!dirty)return;
+    // Navigation and processing flush actual edits. Only an explicit Apply
+    // retries legacy split/audio-sync repairs on an otherwise unchanged plan.
+    const retrySplit=retryRepairs&&!dirty&&state.result_current===false&&plan.tracking.length>1;
+    const retryAudioSync=retryRepairs&&!dirty&&plan.tracking.some(r=>r.audio_sync);
+    if(!dirty&&!retrySplit&&!retryAudioSync)return;
     plan=alignEditedBoundaries(plan,savedPlan);
     const sent=clone(plan);let sentRevision=revision;
+    const retainingSplit=trackingSplits(savedPlan,sent).size>0||retrySplit;
+    const audioRegions=p=>p.tracking.filter(r=>r.audio_sync&&r.enabled!==false).map(r=>[r.id,r.start_ms,r.end_ms]);
+    const changingAudioSync=retryAudioSync||!equal(audioRegions(savedPlan),audioRegions(sent));
     savePromise=(async()=>{
-        if(trackingSplits(savedPlan,sent).size){
+        const checks=[
+            [retainingSplit,'tracking_splits','Restart ComfyUI after processing finishes to retain detections when splitting. Your split is kept as an unapplied draft.'],
+            [sent.tracking.some(r=>r.method==='image_motion'),'image_motion','Restart ComfyUI to enable image motion, then Apply again. Your marks are kept.'],
+            [sent.tracking.some(r=>r.isolate_subject),'subject_crop','Restart ComfyUI to enable person crops, then Apply again. Your edits are kept.'],
+            [sent.tracking.some(r=>r.anchor==='mask_anchor'||r.mask_anchor),'mask_anchors','Restart ComfyUI to enable painted 3D anchors, then refresh its main tab and reopen this timeline. Your edits are kept.'],
+            [sent.stabilization.some(r=>r.reference.point_mask),'reference_masks','Restart ComfyUI to enable reference masks, then refresh its main tab and reopen this timeline. Your edits are kept.'],
+            [sent.stabilization.some(r=>r.reference.transform_mode==='orientation'),'orientation_stabilization','Restart ComfyUI to enable head orientation stabilization, then retry. Your edits are kept.'],
+            [sent.stabilization.some(r=>['similarity','orientation'].includes(r.reference.transform_mode)),'similarity_stabilization','Restart ComfyUI to enable position, rotation and scale correction. Your edits are kept.'],
+            [sent.stabilization.some(r=>r.reference.keyframes||r.reference.tracking_mode==='offline'),'keyframes','Restart ComfyUI to enable reference keyframes and offline tracking, then retry Apply. Your unapplied edits are kept in this tab.'],
+        ].filter(([needed])=>needed);
+        if(checks.length){
+            // One fresh capability response per save, shared by every feature.
             const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
-            if(capabilities.tracking_splits!==1)throw new Error('Restart ComfyUI after processing finishes to retain detections when splitting. Your split is kept as an unapplied draft.');
-            await flushSplitEditor(state.editor_session);
+            for(const [,key,message]of checks)if(capabilities[key]!==1)throw new Error(message);
         }
-        if(sent.tracking.some(r=>r.method==='image_motion')){
-            const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
-            if(capabilities.image_motion!==1)throw new Error('Restart ComfyUI to enable image motion, then Apply again. Your marks are kept.');
-        }
-        if(sent.tracking.some(r=>r.isolate_subject)){
-            const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
-            if(capabilities.subject_crop!==1)throw new Error('Restart ComfyUI to enable person crops, then Apply again. Your edits are kept.');
-        }
-        if(sent.tracking.some(r=>r.anchor==='mask_anchor'||r.mask_anchor)){
-            const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
-            if(capabilities.mask_anchors!==1)throw new Error('Restart ComfyUI to enable painted 3D anchors, then refresh its main tab and reopen this timeline. Your edits are kept.');
-        }
-        if(sent.stabilization.some(r=>r.reference.point_mask))await requireMaskBackend();
-        if(sent.stabilization.some(r=>['similarity','orientation'].includes(r.reference.transform_mode)))await requireTransformBackend(sent);
-        if(sent.stabilization.some(r=>r.reference.keyframes||r.reference.tracking_mode==='offline'))await requireReferenceBackend(location.href);
+        if(retainingSplit||changingAudioSync)await flushSplitEditor(state.editor_session);
         let next;
         for(let attempt=0;attempt<3;attempt++){
             try{
-                next=await jsonResponse(await fetch(api,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({revision:sentRevision,plan:sent}),signal:AbortSignal.timeout(30000)}));
+                next=await jsonResponse(await fetch(api,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({revision:sentRevision,plan:sent}),signal:AbortSignal.timeout(retainingSplit||changingAudioSync?120000:30000)}));
                 break;
             }catch(error){
-                if(error.status!==409||attempt===2)throw error;
-                const latest=await jsonResponse(await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(15000)}));
+                const lostReply=['TimeoutError','AbortError','TypeError'].includes(error.name);
+                if(error.status!==409&&!lostReply||attempt===2)throw error;
+                if(lostReply)feedback('applying','Save reply delayed · checking whether your split was saved…');
+                let latest;
+                try{latest=await jsonResponse(await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(15000)}));}
+                catch(checkError){if(!lostReply)throw checkError;}
+                if(lostReply&&(!latest||!equal(latest.plan,sent)))throw new Error('The save has not been confirmed yet. Your edits are kept in this tab. Retry Apply to check the saved result.');
                 if(latest.info.source_id!==sent.source_id)throw error;
                 if(equal(latest.plan,sent)){next=latest;break;} // Save succeeded before the connection dropped.
                 if(!equal(latest.plan,savedPlan))throw error;
@@ -1140,13 +1179,13 @@ async function save() {
         }
         revision=next.revision;savedPlan=clone(next.plan||sent);state={...state,...next};
         if(equal(plan,sent))plan=clone(savedPlan);dirty=!equal(plan,savedPlan);draft();
-        if(next.retained_splits?.revision===next.revision){
+        if(next.retained_splits?.revision===next.revision||next.audio_sync_updated?.revision===next.revision){
             await refreshRenderedClips();
             if(next.editor_session&&typeof BroadcastChannel==='function'){
                 const channel=new BroadcastChannel(`s3f-editor-${next.editor_session}`);
                 channel.postMessage({type:'run'});channel.close();
             }
-            status('Split saved · existing detections retained and trimmed to each part.');
+            status(next.audio_sync_updated?.revision===next.revision?'Audio sync saved · Main cleared in the marked zones; tracking sources kept.':'Split saved · existing detections retained and trimmed to each part.');
         }
     })();
     try{await savePromise;}catch(error){if(error.status===409){$("reload").hidden=false;throw new Error("This plan changed in another tab. Download your edits before loading the latest plan.");}throw error;}finally{savePromise=null;}
@@ -1157,12 +1196,13 @@ function finishApply(error) {
     if(error){feedback("error",error.message);pending.reject(error);}else{appliedPlan=clone(pending.sent);feedback("applied",equal(plan,pending.sent)?"ComfyUI confirmed these settings":"Earlier edits applied · newer edits still pending");status(state.retained_splits?.revision===revision?"Plan applied · saved detections retained and trimmed to each part":"Plan applied to node");pending.resolve();}
     render();
 }
-window.s3fTimelineApply=()=>{
+window.s3fTimelineApply=(options)=>{
     if(applyTask)return applyTask;
-    applyTask=applyWorkflow().finally(()=>{applyTask=null;});
+    applyTask=applyWorkflow(options).finally(()=>{applyTask=null;});
     return applyTask;
 };
-async function applyWorkflow(){
+async function applyWorkflow(options){
+    clearTimeout(autosaveTimer);
     clearError();feedback("applying","Saving the plan…");$("apply").disabled=true;
     try {
         // Commit focused fields before the parent serializes the workflow.
@@ -1177,7 +1217,8 @@ async function applyWorkflow(){
             invalid.scrollIntoView({block:'nearest'});invalid.reportValidity();
             throw new Error(`${selected()?.region.name||'Region'} · ${name}: ${invalid.validationMessage}`);
         }
-        await save();const target=bridge();if(!target)throw new Error("Plan saved locally. Open this page from its ComfyUI node to apply it to the workflow.");
+        await save(options);const target=bridge();if(!target)throw new Error("Plan saved locally. Open this page from its ComfyUI node to apply it to the workflow.");
+        if(target.s3fStandaloneWorkspace){appliedPlan=clone(plan);feedback('applied','Settings saved');status('Settings saved');render();return;}
         const sent=clone(plan),request=uuid();let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});
         applyPending={request,sent,promise,resolve,reject,timer:setTimeout(()=>finishApply(new Error("ComfyUI did not acknowledge Apply. Keep this tab open and retry from the linked node.")),7000)};
         feedback("applying","Waiting for ComfyUI to confirm…");
@@ -1185,12 +1226,7 @@ async function applyWorkflow(){
         return await promise;
     } catch(error){feedback("error",error.message);$("apply").disabled=busy;fail(error);throw error;}
 }
-$("apply").onclick=()=>window.s3fTimelineApply().catch(()=>{});
-async function requireTransformBackend(sent){
-    const data=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
-    if(sent.stabilization.some(r=>r.reference.transform_mode==='orientation')&&data.orientation_stabilization!==1)throw new Error('Restart ComfyUI to enable head orientation stabilization, then retry. Your edits are kept.');
-    if(data.similarity_stabilization!==1)throw new Error('Restart ComfyUI to enable position, rotation and scale correction. Your edits are kept.');
-}
+$("apply").onclick=()=>window.s3fTimelineApply({retryRepairs:true}).catch(()=>{});
 async function requireMaskBackend(){
     const data=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
     if(data.reference_masks!==1)throw new Error('Restart ComfyUI to enable reference masks, then refresh its main tab and reopen this timeline. Your edits are kept.');
@@ -1199,9 +1235,18 @@ function maskSeedKey(id){
     const r=regionById(plan,id)?.region;
     return r?JSON.stringify([state.info.source_id,r.id,r.start_ms,r.end_ms,r.locked,r.reference]):null;
 }
+function imageTargetKey(id){
+    const r=regionById(plan,id)?.region,s=r?.image_motion;
+    return s?JSON.stringify([state.info.source_id,r.id,r.start_ms,r.end_ms,r.method,!!r.locked,r.enabled!==false,s.backend,s.seed_ms,s.target||null,s.reference||null,s.signal,!!s.invert,s.gap_mode||'hold',s.max_gap_ms??1500]):null;
+}
 function validateProcessing(operation,scope=null) {
     const candidatePlan=scope?planForScope(plan,scope):plan;
     if(["detect_cuts","automatic","seed_mask"].includes(operation))return;
+    if(operation==='auto_target'){
+        const r=selected()?.lane==='tracking'?selected().region:null,at=frames.at(activeFrame());
+        if(!r||r.enabled===false||r.locked||r.method!=='image_motion'||at<r.start_ms||at>=r.end_ms)throw new Error('Pause inside an enabled, unlocked image-motion region.');
+        return;
+    }
     if(operation==='preview_anchor'){
         const r=selected()?.lane==='tracking'?selected().region:null,at=frames.at(activeFrame());
         if(!r||r.enabled===false||at<r.start_ms||at>=r.end_ms)throw new Error('Choose a frame inside an enabled tracking region.');
@@ -1232,14 +1277,27 @@ async function process(operation,scopeKind=null) {
         if(document.activeElement?.matches('input,textarea,select'))document.activeElement.blur();
         if(operation==='automatic'){
             const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store'}));
-            if($("automaticStabilization").value==='prepared_masks'&&capabilities.automatic_stabilization!==1)throw new Error('Restart ComfyUI to enable automatic stabilization from painted masks.');
+            if($("automaticMethod").value!=='cotracker'&&$("automaticStabilization").value==='prepared_masks'&&capabilities.automatic_stabilization!==1)throw new Error('Restart ComfyUI to enable automatic stabilization from painted masks.');
             if(capabilities.automatic_scenes!==1)throw new Error('Restart ComfyUI and refresh its main tab to enable automatic scenes.');
+            if($("automaticMethod").value==='cotracker'&&capabilities.automatic_point_tracking!==1)throw new Error('Restart ComfyUI and refresh its main tab to enable CoTracker-only automatic processing.');
         }
         const scope=operation==='selected'?processingScope(plan,scopeKind):null;
         validateProcessing(operation,scope);
+        if(['all','selected','unfinished'].includes(operation)&&plan.tracking.some(r=>r.enabled!==false&&!r.locked&&r.image_motion?.auto_target)){
+            const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store'}));
+            if(capabilities.image_target_processing!==1)throw new Error('Restart ComfyUI to enable target placement during processing, then refresh the main tab.');
+        }
         if(scope){
             const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
             if(capabilities.timeline_scope!==1)throw new Error('Restart ComfyUI to enable explicit processing scopes, then refresh the main tab and reopen this timeline.');
+        }
+        let targetRequest=null,targetKey=null;
+        if(operation==='auto_target'){
+            const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
+            if(capabilities.image_target!==1||capabilities.image_target_processing!==1)throw new Error('Restart ComfyUI and refresh its main tab to enable target placement on the selected frame.');
+            targetRequest={region_id:selected().region.id,at_ms:frames.at(activeFrame()),target:$('imageMotionAutoKind').value,frame_mode:'current'};
+            targetKey=imageTargetKey(targetRequest.region_id);
+            pause();$('previewVariant').value='original';
         }
         let seedRequest=null;
         if(operation==='seed_mask'){
@@ -1261,38 +1319,48 @@ async function process(operation,scopeKind=null) {
             const capabilities=await jsonResponse(await fetch(new URL('../reference-capabilities',location.href),{cache:'no-store',signal:AbortSignal.timeout(10000)}));
             if(capabilities.timeline_stabilize!==1)throw new Error('Restart ComfyUI to enable Track region, then refresh the main ComfyUI tab and reopen the timeline. Your edits are kept.');
         }
-        if(!['detect_cuts','preview_anchor','seed_mask'].includes(operation)&&plan.stabilization.some(r=>r.enabled!==false&&(r.reference.keyframes||r.reference.tracking_mode==='offline')))await requireReferenceBackend(location.href);
+        if(!['detect_cuts','preview_anchor','seed_mask','auto_target'].includes(operation)&&plan.stabilization.some(r=>r.enabled!==false&&(r.reference.keyframes||r.reference.tracking_mode==='offline')))await requireReferenceBackend(location.href);
         await window.s3fTimelineApply();const target=bridge();if(!target)throw new Error("Open this timeline from its ComfyUI node to process it.");
+        if(targetRequest&&targetKey!==imageTargetKey(targetRequest.region_id))throw new Error('Tracking settings changed while preparing target placement. Try again.');
         if(previewRequest&&previewKey!==anchorPreviewKey())throw new Error('Anchor settings changed while preparing the preview. Preview again.');
         busy=true;clearError();$("processingProgress").hidden=false;$("progress").removeAttribute("value");$("progressText").textContent=operation==='stabilize'?'Submitting reference tracking…':"Submitting timeline processing…";status("Queuing processing…");
-        const request=uuid();processPending={request,operation,stabilizationId,previewKey,previewRequest,seedRequest,seedKey:seedRequest?maskSeedKey(seedRequest.region_id):null,acknowledged:false,timer:setTimeout(()=>{if(processPending?.request===request&&!processPending.acknowledged)finishProcess(new Error("ComfyUI did not acknowledge Process. Apply your plan, reload ComfyUI, and reopen the timeline."));},15000)};
+        const request=uuid();processPending={request,operation,targetRequest,targetKey,stabilizationId,previewKey,previewRequest,seedRequest,seedKey:seedRequest?maskSeedKey(seedRequest.region_id):null,acknowledged:false,timer:setTimeout(()=>{if(processPending?.request===request&&!processPending.acknowledged)finishProcess(new Error("ComfyUI did not acknowledge Process. Apply your plan, reload ComfyUI, and reopen the timeline."));},15000)};
         // A distinct bridge operation makes older main tabs reject scopes instead
         // of silently running their legacy marked-range precedence.
-        render();target.postMessage({type:"s3f-timeline-process",session,node,request,operation:scope?'scoped_selected':operation,...(scope?{processing_scope:scope}:{}),stabilization_id:stabilizationId,...(previewRequest?{anchor_preview:previewRequest}:{}),...(seedRequest?{mask_seed:seedRequest}:{}),plan:clone(plan),revision,editor_session:state.editor_session,cut_sensitivity:$("cutSensitivity").value,automatic_options:{people:$("automaticPeople").value,stabilization:$("automaticStabilization").value}},location.origin);
+        render();target.postMessage({type:"s3f-timeline-process",session,node,request,operation:scope?'scoped_selected':operation,...(scope?{processing_scope:scope}:{}),stabilization_id:stabilizationId,...(previewRequest?{anchor_preview:previewRequest}:{}),...(seedRequest?{mask_seed:seedRequest}:{}),...(targetRequest?{image_target:targetRequest}:{}),plan:clone(plan),revision,editor_session:state.editor_session,cut_sensitivity:$("cutSensitivity").value,automatic_options:{method:$("automaticMethod").value,people:$("automaticPeople").value,stabilization:$("automaticStabilization").value,vision_fallback:$("automaticVisionFallback").checked}},location.origin);
     }catch(error){fail(error);}finally{startingOperation=null;renderPreviewControls();}
 }
 function finishProcess(error) {
     trackingDetails.clear();
-    const cutScan=processPending?.operation==="detect_cuts",trackOnly=processPending?.operation==='stabilize',maskOnly=processPending?.operation==='propagate_mask',previewOnly=processPending?.operation==='preview_anchor',seedOnly=processPending?.operation==='seed_mask';
+    const cutScan=processPending?.operation==="detect_cuts",trackOnly=processPending?.operation==='stabilize',maskOnly=processPending?.operation==='propagate_mask',previewOnly=processPending?.operation==='preview_anchor',seedOnly=processPending?.operation==='seed_mask',targetOnly=processPending?.operation==='auto_target';
     if(processPending)clearTimeout(processPending.timer);processPending=null;busy=false;
-    if(previewOnly||seedOnly){
+    if(previewOnly||seedOnly||targetOnly){
         if(error)fail(error);
         $('progress').max=1;$('progress').value=error?0:1;
-        $('progressText').textContent=error?error.message:seedOnly?'Initial mask ready · review with Paint / Erase':'Anchor preview ready';
-        status(error?'Preview stopped':seedOnly?'Initial mask ready':'Anchor preview ready · original frame');render();return;
+        $('progressText').textContent=error?error.message:targetOnly?'Target placement finished · review the marks':seedOnly?'Initial mask ready · review with Paint / Erase':'Anchor preview ready';
+        status(error?'Preview stopped':targetOnly?'Target placement finished':seedOnly?'Initial mask ready':'Anchor preview ready · original frame');render();return;
     }
     if(error){fail(error);$("progressText").textContent=error.message;status(cutScan?"Cut scan stopped · previous markers kept":"Processing stopped · completed chunks remain cached");}
     else{$("progress").max=1;$("progress").value=1;$("progressText").textContent=cutScan?`Cut scan complete · ${cuts().length} markers`:trackOnly?'Tracking complete · stabilized preview ready':maskOnly?'Mask propagation complete · ready to track':"Processing complete";status(cutScan?"Cut guides ready · jump to a cut or select a shot to plan its tracking":trackOnly?'Tracking complete · review the stabilized preview':maskOnly?'Mask ready · review it and continue to Stabilize':"Processing complete · open Motion Studio to review the curves");}
     render();
 }
+$('imageMotionTrack').onclick=()=>{
+    const r=selected()?.region;if(!r)return;
+    plan.selected_ids=[r.id];imageMotion.cancel();drawSource();process('selected','regions');
+};
 $("processAll").onclick=()=>process("all");$("processSelected").onclick=()=>process("selected","range");$("processRegions").onclick=()=>process("selected","regions");$("processUnfinished").onclick=()=>process("unfinished");
 $("detectCuts").onclick=()=>process("detect_cuts");
+try{$('automaticMethod').value=localStorage.getItem('s3f-automatic-method')==='cotracker'?'cotracker':'sam3d';}catch{}
+$('automaticMethod').onchange=()=>{try{localStorage.setItem('s3f-automatic-method',$('automaticMethod').value);}catch{}render();};
+try{$('automaticVisionFallback').checked=localStorage.getItem('s3f-automatic-vision-fallback')!=='false';}catch{}
+$('automaticVisionFallback').onchange=()=>{try{localStorage.setItem('s3f-automatic-vision-fallback',String($('automaticVisionFallback').checked));}catch{}};
 $('processAutomatic').onclick=()=>process('automatic');
 $('automaticSuggestion').onchange=()=>attempt(()=>updateRegion({automatic:{...selected().region.automatic,suggest:$('automaticSuggestion').checked}}));
 function autoReviews(){return plan.tracking.filter(r=>r.automatic).map(region=>{const row=state.report?.regions?.find(row=>row.id===region.id);return {region,reasons:[...new Set([...(region.automatic.review||[]),...(row?.review||[]),...(row?.error?[row.error]:[])])]};}).filter(row=>row.reasons.length);}
 $('nextAutoReview').onclick=()=>{const rows=autoReviews();if(!rows.length)return;const index=rows.findIndex(row=>row.region.id===selected()?.region.id);const row=rows[(index+1)%rows.length];selectRegion(row.region.id);fitRange(row.region.start_ms,row.region.end_ms);seek(row.region.start_ms);};
 $("trackStabilization").onclick=()=>process('stabilize');
 $('previewAnchor').onclick=()=>process('preview_anchor');
+$('imageMotionAuto').onclick=()=>process('auto_target');
 $('showAnchorPreview').onchange=drawSource;
 $('cancelAnchorPreview').onclick=()=>{$('cancel').click();renderAnchorPreviewControls();};
 $("cancel").onclick=()=>{const target=bridge();if(!target){fail(new Error("The ComfyUI window is no longer connected. Cancel the running job in ComfyUI."));return;}target.postMessage({type:"s3f-timeline-cancel",session,node,request:processPending?.request||uuid()},location.origin);$("cancel").disabled=true;$("progressText").textContent="Cancellation requested…";};
@@ -1306,14 +1374,26 @@ window.addEventListener("message",async event=>{
     if(data.max>0){$("progress").max=data.max;$("progress").value=data.value||0;}
     renderPreviewControls();
     if(data.state==="error"||data.error){
-        const error=data.error==="Unknown timeline operation"&&['detect_cuts','stabilize','propagate_mask','extract_anchors','preview_anchor','seed_mask','selected'].includes(processPending.operation)
+        const error=data.error==="Unknown timeline operation"&&['detect_cuts','stabilize','propagate_mask','extract_anchors','preview_anchor','seed_mask','auto_target','selected'].includes(processPending.operation)
             ?"This action needs the updated workflow bridge. Refresh the main ComfyUI tab (Ctrl+Shift+R), then reopen this timeline."
             :data.error||data.text||"Processing failed";
-        const previewOnly=['preview_anchor','seed_mask'].includes(processPending.operation);
+        const previewOnly=['preview_anchor','seed_mask','auto_target'].includes(processPending.operation);
         finishProcess(new Error(error));
         if(!previewOnly)await window.s3fTimelineLoad().catch(fail);
     }
     else if(data.state==="complete") {try{
+        if(processPending.operation==='auto_target'){
+            const result=data.image_target,request=processPending.targetRequest,r=regionById(plan,request.region_id)?.region;
+            if(!result||result.source_id!==state.info.source_id||result.region_id!==request.region_id||result.requested_target!==request.target||imageTargetKey(request.region_id)!==processPending.targetKey)throw new Error('The source or tracking settings changed. Locate the target again.');
+            const settings=imageTargetSettings(r,result,state.info);
+            finishProcess();
+            $('imageMotionAutoStatus').textContent=(settings?'Suggested '+result.target.kind.replaceAll('_',' ')+(result.reference?' with '+result.reference.kind.replaceAll('_',' ')+' reference':' · no reference')+' · ':'No reliable target found · previous marks kept. ')+result.reason+(result.cached?' · saved detection reused':'');
+            if(settings){
+                edit(changeRegion(plan,r.id,{image_motion:settings},state.info,frames),'Suggested marks added · review or adjust them before processing. Undo restores your previous marks.');
+                selectRegion(r.id);pause();$('previewVariant').value='original';seek(result.at_ms);
+            }
+            return;
+        }
         if(processPending.operation==='seed_mask'){
             const pending=processPending,result=data.mask_seed,request=pending.seedRequest;
             if(!result||result.source_id!==state.info.source_id||result.region_id!==request.region_id||result.frame!==request.frame||!Number.isFinite(result.at_ms)||Math.abs(result.at_ms-request.at_ms)>.002||!result.strokes?.length||!equal(result.settings,request.settings)||maskSeedKey(request.region_id)!==pending.seedKey)throw new Error('The source or reference settings changed. Generate the initial mask again.');
@@ -1363,18 +1443,23 @@ async function loadState(next, force = false) {
     if(force){history=[];pendingState=null;conflictingDraft=false;$("reload").hidden=true;}
     const source=next.info.source;$("sourceName").textContent=typeof source==="string"?source.split("/").at(-1):String(source?.path||source?.name||"Source video").split("/").at(-1);
     if(!busy)status(dirty?"Unapplied edits":"Plan loaded · select regions to configure processing");
-    renderUnits();render();scheduleThumbs();document.querySelector("main").inert=false;void refreshRenderedClips();
+    renderUnits();render();restoreLinkedPlayhead();scheduleThumbs();document.querySelector("main").inert=false;void refreshRenderedClips();
 }
 window.s3fTimelineLoad=()=>{
-    if(loading)return loading;
+    if(loading){loadAgain=true;return loading;}
     loading=(async()=>{
-        const response=await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(120000),...(stateTag?{headers:{'If-None-Match':stateTag}}:{})});
-        if(response.status===304&&stateTag)return false;
-        const next=await jsonResponse(response);
-        if(state&&equal(next,state)){stateTag=response.headers.get('ETag');return false;}
-        await loadState(next);
-        if(state===next)stateTag=response.headers.get('ETag');
-        return true;
+        let changed=false;
+        do {
+            loadAgain=false;
+            const response=await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(120000),...(stateTag?{headers:{'If-None-Match':stateTag}}:{})});
+            if(response.status===304&&stateTag)continue;
+            const next=await jsonResponse(response);
+            if(state&&equal(next,state)){stateTag=response.headers.get('ETag');continue;}
+            await loadState(next);
+            if(state===next)stateTag=response.headers.get('ETag');
+            changed=true;
+        } while(loadAgain);
+        return changed;
     })().finally(()=>{loading=false;});
     return loading;
 };
@@ -1395,7 +1480,7 @@ window.addEventListener("beforeunload",event=>{if(prefetching())return;draft();i
 function scheduleThumbs() {clearTimeout(thumbTimer);thumbTimer=setTimeout(drawThumbnails,300);}
 function drawThumbnails() {
     // Small cached images are fetched only for the visible range; decoding the source remains browser streaming.
-    const target=$("thumbnails");if(!target||!state)return;
+    const target=$("thumbnails");if(!target||!state||$('timelineBody').hidden)return;
     const width=target.getBoundingClientRect().width,count=thumbnailCount(width,layout.settings.thumbnails,state.info.width/state.info.height),fragment=document.createDocumentFragment(),seen=new Set();
     for(let i=0;i<count;i++){
         const at=frames.snap(clamp(view.start_ms+view.span_ms*(i+.5)/count,...sourceBounds())),image=document.createElement("img"),button=document.createElement("button");
@@ -1417,6 +1502,11 @@ async function initialize() {
         if(!regionById(plan,activeId))activeId=plan.selected_ids?.[0]||plan.tracking[0]?.id||null;
         draft();status(conflictingDraft?"Recovered older draft · download it before loading the latest plan":"Recovered unsaved edits from this browser · Apply to node to keep them");feedback("pending","Recovered unapplied edits");render();
     }
+    else if(!local&&!state.report&&(state.editor_only||!state.project)&&state.revision===1&&trackingDefault()==='cotracker'){
+        const r=plan.tracking[0],[start,end]=sourceBounds();
+        if(plan.tracking.length===1&&!plan.stabilization.length&&r.id==='tracking_0'&&r.name==='Full video'&&!r.locked&&r.enabled!==false&&!r.automatic&&(!r.method||r.method==='sam3d')&&r.anchor==='pelvis'&&r.start_ms===start&&r.end_ms===end&&!Object.keys(r.settings||{}).length&&!r.additional_anchors?.length&&equal(r.rois,[[0,0,1,1]]))
+            edit(changeRegion(plan,r.id,imageMotionPatch(start),state.info,frames),'CoTracker default applied · Auto target will run with processing');
+    }
     let polling=false;
     pollTimer=setInterval(async()=>{if(prefetching()||!editorVisible()||polling||savePromise||applyPending||loading)return;polling=true;try{if(!await window.s3fTimelineLoad())await refreshRenderedClips();}catch(_){/* Explicit Apply/Process surfaces connection failures without interrupting edits. */}finally{polling=false;}},4000);
 }
@@ -1427,4 +1517,5 @@ initialize().catch(error=>{fail(error);status("Timeline could not load");window.
 
 $("openStudio").addEventListener("click",event=>{if(openWorkspacePage($("openStudio").href))event.preventDefault();});
 window.s3fHasUnsavedEdits=()=>dirty||!!applyPending;
+window.s3fSnapshotTag=()=>stateTag;
 window.s3fPausePreview=pause;

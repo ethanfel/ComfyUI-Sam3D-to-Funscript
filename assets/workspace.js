@@ -1,3 +1,4 @@
+import {handoffPlayhead,restoreFramePlayhead} from './video-preview.mjs?v=playhead-sync-1';
 const $=id=>document.getElementById(id), pages=new Map();
 let active=null,nextId=0,anchor=null,hostId=null,lastHost=0,hostConnected=false,serverConnected=null,checking=false;
 const workspace=new URLSearchParams(location.search).get('workspace');
@@ -6,6 +7,7 @@ window.s3fWorkflowHost=()=>{try{return window.opener&&!window.opener.closed&&win
 function select(key, refresh=false){
     if(!pages.has(key))key=pages.keys().next().value;
     if(!key)return;
+    if(active!==key)handoffPlayhead(pages.get(active)?.frame,pages.get(key)?.frame);
     active=key;
     for(const [id,page]of pages){
         page.panel.hidden=id!==key;page.tab.setAttribute("aria-selected",String(id===key));page.tab.tabIndex=id===key?0:-1;
@@ -14,8 +16,9 @@ function select(key, refresh=false){
     if(refresh)refreshPage(pages.get(key));
 }
 function refreshPage(page){
-    if(!page?.descriptor.key.startsWith('motion:'))return;
-    try{Promise.resolve(page.frame?.contentWindow.s3fUpdate?.()).catch(error=>window.s3fWorkspaceNotice(error.message||String(error)));}
+    if(!page?.frame)return;
+    const win=page.frame.contentWindow,refresh=page.descriptor.key.startsWith('motion:')?win.s3fUpdate:page.descriptor.key.startsWith('timeline:')?win.s3fTimelineLoad:null;
+    try{Promise.resolve(refresh?.()).catch(error=>window.s3fWorkspaceNotice(error.message||String(error)));}
     catch(error){window.s3fWorkspaceNotice(error.message||String(error));}
 }
 function add(descriptor){
@@ -30,7 +33,7 @@ function add(descriptor){
     page.descriptor=descriptor;page.tab.textContent=descriptor.label;
     if(descriptor.url&&!page.frame){
         const frame=document.createElement("iframe");frame.title=descriptor.label;frame.allow="fullscreen";frame.src=safeURL(descriptor.url);
-        frame.onload=()=>window.s3fWorkflowHost()?.postMessage({type:"s3f-workspace-frames",workspace:new URLSearchParams(location.search).get("workspace")},location.origin);
+        frame.onload=()=>{restoreFramePlayhead(frame);window.s3fWorkflowHost()?.postMessage({type:"s3f-workspace-frames",workspace:new URLSearchParams(location.search).get("workspace")},location.origin);};
         page.panel.replaceChildren(frame);page.frame=frame;
     }else if(!page.frame){
         const box=document.createElement("div"),title=document.createElement("h1"),text=document.createElement("p");box.className="waiting";title.textContent=descriptor.label;

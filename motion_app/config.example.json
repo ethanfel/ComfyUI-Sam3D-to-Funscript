@@ -1,0 +1,9 @@
+{
+  "output": "/media/unraid/comfyui/output",
+  "data": "/data",
+  "source_timestamp_ns": 100,
+  "workers": [
+    {"id": "main", "name": "Main · RTX PRO 6000", "url": "http://192.168.1.12:8188", "exclude_nodes": ["S3F_VideoVariant"]},
+    {"id": "secondary", "name": "Secondary · RTX 5090", "url": "http://192.168.1.22:8189"}
+  ]
+}

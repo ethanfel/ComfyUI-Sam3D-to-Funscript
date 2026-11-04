@@ -12,7 +12,7 @@ import time
 import unicodedata
 import uuid
 
-from .folder_store import FolderStore, LOCK, editing_session, identity
+from .folder_store import FolderStore, LOCK, ENTRY_NAMES, editing_session, identity
 from .reference import atomic_json
 from .video import fingerprint
 from .civitai_review import CivitaiReview, STAGING
@@ -221,10 +221,35 @@ class CivitaiLibrary:
             finally:temporary.unlink(missing_ok=True)
         return {'configured':bool(self.token())}
 
-    def catalogue(self, folder):
+    def catalogue(self, folder, identifiers=None):
         from .folder_queue import FolderQueue
+        if identifiers is not None:
+            identifiers=list(dict.fromkeys(video_id(value) for value in identifiers))
+            if len(identifiers)>200:raise ValueError('Request at most 200 clip statuses at once.')
         CivitaiReview(self).recover(folder)
-        listing=self.folders.scan(folder);settings=self.settings(folder);index={};categories=set(settings['categories']);metadata=self.metadata.read()
+        settings=self.settings(folder);index={};categories=set(settings['categories']);metadata=self.metadata.read();unindexed=[]
+        if identifiers is None:
+            listing=self.folders.scan(folder)
+        else:
+            with LOCK:
+                state=self.folders.read(folder);root=Path(state['root'])
+                if not root.is_dir():raise ValueError('The video folder is unavailable. Reconnect its drive and refresh.')
+                managed={record['name']:(clip,record) for clip,record in state.get('civitai',{}).items() if record.get('state')!='rejected'}
+                known=ENTRY_NAMES.get(self.folders._entry_key(state))
+                names=set(known.values() if known is not None else ())|set(managed)
+                entries=[];covered=set()
+                for name in names:
+                    match=ID_PATTERN.search(Path(name).name)
+                    record=managed.get(name)
+                    identifier=str(record[1]['id']) if record else match.group(1) if match else None
+                    parent=Path(name).parent.as_posix()
+                    if parent!='.' and not parent.startswith(STAGING+'/'):categories.add(parent)
+                    if identifier not in identifiers:continue
+                    covered.add(identifier)
+                    entry=self.folders._entry(state,root/name,managed)
+                    if entry is not None:entries.append(entry)
+                if known is None:unindexed=[identifier for identifier in identifiers if identifier not in covered]
+                listing=dict(folder=folder,root=state['root'],recursive=state['recursive'],entries=entries)
         for entry in listing['entries']:
             match=ID_PATTERN.search(Path(entry['name']).name)
             parent=Path(entry['name']).parent.as_posix()
@@ -236,33 +261,76 @@ class CivitaiLibrary:
             row['processed']=bool(row['existing'] or row['batch_result']=='ready' or state and state.get('project_path') and not state.get('editor_only'))
             index.setdefault(match.group(1),[]).append(row)
         with DOWNLOAD_LOCK:downloads={key[1]:dict(value) for key,value in DOWNLOADS.items() if key[0]==folder}
-        return {'folder':folder,'root':listing['root'],'items':index,'categories':sorted(categories,key=str.casefold),
+        saved=self.folders.read(folder)
+        series=copy.deepcopy(saved.get('civitai_series',{}))
+        for identifier,entries in index.items():
+            for entry in entries:entry['series']=copy.deepcopy(series.get(identifier))
+        return {**({'status_ids':identifiers,'unindexed_ids':unindexed} if identifiers is not None else {}),
+                'folder':folder,'root':listing['root'],'items':index,'categories':sorted(categories,key=str.casefold),
                 'ignored':settings['ignored'],'downloads':downloads,'token_configured':bool(self.token()),'recursive':listing['recursive'],
-                'queue':FolderQueue(self.root).read(folder),'video_galleries':True,'tag_browsing':True,'tag_search':True,'multi_tag_browsing':True,'card_categories':True,
-                'set_aside':self.folders.read(folder).get('civitai_set_aside',{}),
+                'queue':FolderQueue(self.root).read(folder),'queue_downloads':True,'video_galleries':True,'tag_browsing':True,'tag_search':True,'multi_tag_browsing':True,'card_categories':True,
+                'set_aside':saved.get('civitai_set_aside',{}),'series':series,'series_labels':True,'series_insert':True,'series_append':True,
                 'metadata':dict(total=len(index),known=sum(bool(metadata.get(identifier,{}).get('fetched_at')) for identifier in index),job=self.metadata.status(folder))}
 
-    def add_category(self, folder, name):
+    def save_series(self, folder, options):
+        """Keep a named sequence label by Civitai ID, including clips not downloaded yet."""
+        identifier=video_id(options.get('id'));enabled=options.get('enabled');append=options.get('append',False)
+        if type(enabled) is not bool:raise ValueError('Choose whether this clip is part of a series.')
+        if type(append) is not bool or append and not enabled:raise ValueError('Append requires an enabled series label.')
+        label=None
+        if enabled:
+            name=options.get('name');number=options.get('number')
+            if not isinstance(name,str) or not name.strip() or len(name)>200 or any(ord(c)<32 for c in name):
+                raise ValueError('Enter a series name of up to 200 characters.')
+            if not append and (type(number) is not int or not 1<=number<=2**53-1):
+                raise ValueError('Enter a positive whole clip number.')
+            label=dict(name=unicodedata.normalize('NFC',name.strip()),number=number)
+        with LOCK:
+            state=self.folders.read(folder)
+            if state.get('kind')=='h3':raise ValueError('Choose a video library for Civitai series labels.')
+            series=state.setdefault('civitai_series',{})
+            if append:
+                previous=series.get(identifier)
+                if previous and previous['name']==label['name']:
+                    return dict(id=identifier,series=dict(previous))
+                number=max((value['number'] for value in series.values() if value['name']==label['name']),default=0)+1
+                if number>2**53-1:raise ValueError('This series has reached the largest supported clip number.')
+                label['number']=number
+            shifted={}
+            if label is not None and series.get(identifier)!=label and any(key!=identifier and value['name']==label['name'] and value['number']==label['number'] for key,value in series.items()):
+                following={key:value for key,value in series.items() if key!=identifier and value['name']==label['name'] and value['number']>=label['number']}
+                if any(value['number']>=2**53-1 for value in following.values()):raise ValueError('A series clip number is too large to move up.')
+                for key,value in following.items():
+                    series[key]=dict(name=value['name'],number=value['number']+1)
+                    shifted[key]=dict(series[key])
+            if label is None:series.pop(identifier,None)
+            else:series[identifier]=label
+            self.folders.write(state)
+        result=dict(id=identifier,series=label)
+        if shifted:result['shifted']=shifted
+        return result
+
+    def add_category(self, folder, name, identifiers=None):
         name=category_name(name)
         with LOCK:
             self.folders.read(folder);settings=self.settings(folder)
             if name not in settings['categories']:settings['categories'].append(name)
             path=self.settings_path(folder);path.parent.mkdir(parents=True,exist_ok=True);atomic_json(path,settings)
-        return self.catalogue(folder)
+        return self.catalogue(folder, identifiers)
 
-    def ignore(self, folder, identifier, ignored):
+    def ignore(self, folder, identifier, ignored, identifiers=None):
         identifier=video_id(identifier)
         if not isinstance(ignored,bool):raise ValueError('Choose ignore or restore.')
         with LOCK:
             self.folders.read(folder);settings=self.settings(folder)
-            entries=self.catalogue(folder)['items'].get(identifier,[])
+            entries=self.catalogue(folder,[identifier] if identifiers is not None else None)['items'].get(identifier,[])
             for entry in entries:
                 with editing_session(entry['timeline']):pass
-            for entry in entries:self.folders.ignore(folder,entry['id'],ignored,entry['note'])
+            for entry in entries:self.folders.ignore(folder,entry['id'],ignored,entry['note'],compact=identifiers is not None)
             settings['ignored']=[i for i in settings['ignored'] if i!=identifier]
             if ignored:settings['ignored'].append(identifier)
             path=self.settings_path(folder);path.parent.mkdir(parents=True,exist_ok=True);atomic_json(path,settings)
-        return self.catalogue(folder)
+        return self.catalogue(folder, identifiers)
 
     @staticmethod
     def query(options):
@@ -336,8 +404,14 @@ class CivitaiLibrary:
         if not isinstance(query,str) or not query.strip() or len(query)>120 or any(ord(c)<32 for c in query):
             raise ValueError('Enter a tag name of up to 120 characters.')
         query=query.strip().lower()
+        from .civitai_tag_cache import TagSearchCache
+        force=options.get('force',False)
+        if type(force) is not bool:raise ValueError('Refresh must be true or false.')
+        token=self.token();cache=TagSearchCache(self.root);key=cache.key(site,query,level,token)
+        cached=None if force else cache.get(key)
+        if cached is not None:return cached
         params={'query':query,'entityType':['Image'],'limit':20,'page':1,'nsfwLevel':level}
-        payload=fetch_json(f'https://{site}/api/trpc/tag.getAll?'+urlencode({'input':json.dumps({'json':params})}),self.token())
+        payload=fetch_json(f'https://{site}/api/trpc/tag.getAll?'+urlencode({'input':json.dumps({'json':params})}),token)
         try:
             data=payload['result']['data']
             if isinstance(data,dict) and 'json' in data:data=data['json']
@@ -345,7 +419,8 @@ class CivitaiLibrary:
             if not isinstance(rows,list):raise TypeError()
         except (KeyError,TypeError) as error:
             raise ValueError('Civitai did not return tag suggestions. Try the search again.') from error
-        return dict(query=query,site=site,tags=source_tags(rows)[:20])
+        result=dict(query=query,site=site,tags=source_tags(rows)[:20]);cache.put(key,result)
+        return result
 
     def gallery(self, folder, options):
         """Resolve old local downloads on demand; never guess a post or creator."""

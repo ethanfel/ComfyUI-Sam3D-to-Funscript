@@ -48,6 +48,49 @@ export function previewTimelineTime(seconds, variant, mapping, sourceOriginMs = 
     return seconds*1000-offset;
 }
 
+// Tab handoffs use source-timeline milliseconds, never a rendered video's
+// currentTime (which may have a crop offset or a different timestamp origin).
+export function linkedPlayhead({read, seek}, host = window) {
+    let pending = null;
+    const apply = () => {
+        if (!pending) return false;
+        const current = read();
+        if (!current) return false; // The project/frame index is still loading.
+        const next = pending; pending = null;
+        const owners = ['timeline', 'editor'];
+        if (!owners.some(key => current[key] && current[key] === next[key]) ||
+            owners.some(key => current[key] && next[key] && current[key] !== next[key])) return false;
+        if (!current.source?.path || current.source.path !== next.source?.path ||
+            ['size', 'mtime_ns'].some(key => current.source[key] != null && next.source[key] != null &&
+                Number(current.source[key]) !== Number(next.source[key]))) return false;
+        seek(next.time_ms);
+        return true;
+    };
+    host.s3fGetPlayhead = () => pending || read();
+    host.s3fSetPlayhead = position => {
+        if (!Number.isFinite(position?.time_ms)) return false;
+        pending = position;
+        return apply();
+    };
+    return apply;
+}
+
+export function restoreFramePlayhead(frame) {
+    const position = frame?.s3fPendingPlayhead;
+    if (!position || !frame.contentWindow?.s3fSetPlayhead) return;
+    delete frame.s3fPendingPlayhead;
+    frame.contentWindow.s3fSetPlayhead(position);
+}
+
+export function handoffPlayhead(from, to) {
+    if (!from || !to || from === to) return;
+    const position = from.s3fPendingPlayhead || from.contentWindow?.s3fGetPlayhead?.();
+    if (!position) return;
+    // Retain the handoff even if the destination iframe has not loaded its JS.
+    to.s3fPendingPlayhead = position;
+    restoreFramePlayhead(to);
+}
+
 // Timeline renders already live in ComfyUI's output directory. Use its bounded
 // /view file service so saved runs can be reviewed without a backend restart.
 export function timelineOutputURL(session, relative, base) {

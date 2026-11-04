@@ -18,7 +18,7 @@ from .motion_gaps import repeat_gaps
 from .video import fingerprint
 
 VERSION = 1
-CURVE_VERSION = 6
+CURVE_VERSION = 7
 
 
 def normalize_motion(raw, info):
@@ -55,6 +55,12 @@ def normalize_motion(raw, info):
     if type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0:
         raise ValueError('Maximum image-motion gap must be a nonnegative number of milliseconds')
     result['max_gap_ms'] = float(limit)
+    if 'auto_target' in raw:
+        if type(raw['auto_target']) is not bool:raise ValueError('Auto target must be enabled or disabled')
+        result['auto_target'] = raw['auto_target']
+    if 'target_kind' in raw:
+        if raw['target_kind'] not in ('auto', 'hand', 'penis_base'):raise ValueError('Unknown automatic target')
+        result['target_kind'] = raw['target_kind']
     return result
 
 

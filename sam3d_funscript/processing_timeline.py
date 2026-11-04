@@ -98,6 +98,11 @@ def normalize_plan(raw, info):
             if type(region["enabled"]) is not bool or type(region["locked"]) is not bool:
                 raise ValueError("Region enabled and locked flags must be booleans")
             if lane == "tracking":
+                audio_sync = source.get('audio_sync', False)
+                if type(audio_sync) is not bool:
+                    raise ValueError('Region audio sync flag must be a boolean')
+                if audio_sync:
+                    region['audio_sync'] = True
                 method = source.get("method", "sam3d")
                 if method == 'image_motion':
                     from .image_motion import normalize_motion
@@ -135,6 +140,10 @@ def normalize_plan(raw, info):
                     auto = source['automatic']
                     if not isinstance(auto, dict) or auto.get('version') != 1 or type(auto.get('suggest')) is not bool:
                         raise ValueError('Invalid automatic scene settings')
+                    if 'vision_fallback' in auto and type(auto['vision_fallback']) is not bool:
+                        raise ValueError('Vision fallback must be a boolean')
+                    if auto.get('method', 'sam3d') not in ('sam3d', 'cotracker'):
+                        raise ValueError('Unknown automatic tracking method')
                     if not isinstance(auto.get('people'), list) or not isinstance(auto.get('review'), list) or any(not isinstance(r, str) for r in auto['review']):
                         raise ValueError('Invalid automatic scene review')
                     for detected in auto['people']:
@@ -202,7 +211,7 @@ def compile_jobs(plan, info):
     stabilizers = [r for r in plan["stabilization"] if r["enabled"]]
     source_start, source_end = float(Fraction(info["start"]) * 1000), float(info["end_ms"])
     for region in plan["tracking"]:
-        if not region["enabled"]:
+        if not region["enabled"] or region.get('audio_sync'):
             continue
         left, right = region["start_ms"], region["end_ms"]
         if region.get('method') == 'image_motion':
@@ -252,7 +261,7 @@ def _region_settings(region, anchor=None, person=None):
 
 
 def _stable(value):
-    result = {k: deepcopy(v) for k, v in value.items() if k not in ("name", "locked", "enabled")}
+    result = {k: deepcopy(v) for k, v in value.items() if k not in ("name", "locked", "enabled", "audio_sync")}
     if 'reference' in result: result['reference'].pop('auto_points', None)
     mask = result.get("reference", {}).get("point_mask")
     if mask:
@@ -418,6 +427,14 @@ def _assembled_actions(parts, axis, duration, join_ms, gap_policy):
 
 def assemble_projects(region_projects, plan, info):
     if not region_projects:
+        if any(r.get('audio_sync') and r['enabled'] for r in plan['tracking']):
+            from .editor import blank_project
+            from .audio_sync import apply_regions
+            project = blank_project(dict(source=info['source'], duration_ms=info['end_ms'],
+                source_origin_ms=float(Fraction(info.get('source_origin', '0'))*1000),
+                image_size=[info['height'], info['width']], processing_timeline=dict(plan=deepcopy(plan), coverage=[])))
+            apply_regions(project, plan)
+            return project
         return None
     ordered = sorted(region_projects, key=lambda p: p["metadata"]["processing_coverage"][0][0])
     project = combine_projects({f"project_{i}": value for i, value in enumerate(ordered)})
@@ -450,11 +467,20 @@ def assemble_projects(region_projects, plan, info):
         anchor = p["config"]["target_anchor"]
         source["label"] = f"{region['name']} · {anchor.replace('_', ' ')}"
         source["input"] = f"region:{region['id']}:{anchor}"
+        if p['metadata'].get('motion_review',{}).get('accepted'):
+            source['input'] += ':reviewed'
+            source['label'] += ' · reviewed'
+        elif p['metadata'].get('motion_review',{}).get('key'):
+            source['input'] += ':attempt:'+p['metadata']['motion_review']['key'][:12]
+            source['label'] += ' · rejected correction'
+        if p['metadata'].get('method_recovery'):
+            source['input'] += ':sam3d-recovery'
+            source['label'] += ' · SAM3D recovery'
         if region.get('candidate_people'):
             source['input'] += f":person{p['config']['target_person']}"
             source['label'] += f" · person {p['config']['target_person']}"
     project["timeline"]["latest"] = {s["input"]: s["id"] for s in project["timeline"]["sources"]}
-    if all(p['metadata'].get('image_motion') for p in ordered):
+    if primary and all(p['metadata'].get('image_motion') for _, p in primary):
         project['config']['enabled_axes'] = ['L0']
     for track, p in zip(project["timeline"]["tracks"], ordered):
         track["name"] = f"{p['metadata']['processing_region']['name']} · {p['config']['target_anchor'].replace('_', ' ')}"
@@ -466,6 +492,8 @@ def assemble_projects(region_projects, plan, info):
         "image_size": [info["height"], info["width"]], "processing_timeline": {"version": VERSION, "plan": deepcopy(plan), "coverage": [[a, b] for a, b, _ in parts]}}
     project["warnings"] = list(dict.fromkeys(warning for p in ordered for warning in p.get("warnings", [])))
     project["warnings"].append(f"Unprocessed gaps use {plan['gap_policy']}; all six output axes use the same completed regions. Joins are illustrative script blends, not device-limit checks.")
+    from .audio_sync import apply_regions
+    apply_regions(project, plan)
     return project
 
 
@@ -580,7 +608,7 @@ def run_stabilization(info, plan, root, checkpoint, region_ids=None, use_cache=T
 
 def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, checkpoint=None,
                  operation="all", use_cache=True, mask_video_range=None, progress=None, interrupt=None,
-                 stabilization_errors=None, stabilization_reviews=None):
+                 stabilization_errors=None, stabilization_reviews=None, vision_context=None):
     """Process selected work and atomically checkpoint each completed chunk."""
     plan = normalize_plan(plan, info)
     stabilization_errors = stabilization_errors or {}
@@ -591,7 +619,8 @@ def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, check
         raise ValueError("A source mask cannot be used on independently stabilized regions. Use person ROIs here, or supply a matching stabilized mask outside this timeline.")
     if mask_video_range is not None and any(r["enabled"] and r["person"] != 0 for r in plan["tracking"]):
         raise ValueError("A mask video identifies one person. Set tracking person to 0 for masked regions.")
-    model = _model_identity(model_file) if any(r['enabled'] and r.get('method') != 'image_motion' for r in plan['tracking']) else None
+    from .automatic_fallback import apply_fallbacks, needs_pose
+    model = _model_identity(model_file) if any(r['enabled'] and not r.get('audio_sync') and r.get('method') != 'image_motion' and needs_pose(r) for r in plan['tracking']) else None
     _number(sample_fps, "Sample rate")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Batch size must be a positive integer")
@@ -618,7 +647,8 @@ def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, check
         a, b = plan["selection"]
         intersects = any(overlaps_range(j, a, b) for j in jobs) if b > a else any(
             j["region_id"] in selected or j["stabilization_id"] in selected for j in jobs)
-        if not intersects:
+        audio_selected = any(r['enabled'] and r.get('audio_sync') and (overlaps_range(r, a, b) if b > a else r['id'] in selected) for r in plan['tracking'])
+        if not intersects and not audio_selected:
             raise ValueError("The selection has no enabled tracking coverage. Add or enable a tracking region there; stabilization runs together with overlapping tracking regions.")
     manifests, projects = {}, []
 
@@ -630,6 +660,22 @@ def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, check
 
     for region in plan["tracking"]:
         if not region["enabled"]:
+            continue
+        if region.get('audio_sync'):
+            report['regions'].append(dict(id=region['id'], start_ms=region['start_ms'], end_ms=region['end_ms'],
+                region=deepcopy(region), state='audio_sync', coverage=[]))
+            continue
+        if not needs_pose(region):
+            row = dict(id=region['id'], region=deepcopy(region), state='pending', coverage=[],
+                start_ms=region['start_ms'], end_ms=region['end_ms'], review=list(region['automatic']['review']))
+            report['regions'].append(row)
+            previous = state['regions'].get(region['id'], {})
+            for path in [previous.get('project_path'), *previous.get('additional_project_paths', [])]:
+                if path and Path(path).is_file():
+                    project = json.loads(Path(path).read_text())
+                    if project['metadata']['processing_coverage'] == [[region['start_ms'], region['end_ms']]]:
+                        projects.append(project)
+                        row.update(state='complete', coverage=project['metadata']['processing_coverage'])
             continue
         if region.get('method') == 'image_motion':
             from .image_motion import run_region
@@ -870,6 +916,15 @@ def run_timeline(info, plan, root, model_file, sample_fps=0, batch_size=8, check
                 row['candidates'] = [p['metadata']['automatic_candidate'] for p in candidates]
                 primary = next((p for p in candidates if p['metadata']['processing_anchor']['primary']), candidates[0])
                 row['review'] = list(dict.fromkeys([*row.get('review', []), *primary['metadata']['automatic_candidate']['review']]))
+    if vision_context is not None:
+        apply_fallbacks(info, plan, root, projects, report, state, checkpoint, operation, use_cache, vision_context, emit, interrupt)
+        from .motion_review import review_projects
+        review_projects(info, plan, root, projects, report, checkpoint, operation, use_cache, vision_context, emit, interrupt)
+        from .sam3d_recovery import recover
+        recover(info,plan,root,projects,report,model_file,operation,use_cache,
+            lambda recovery_plan,recovery_root: run_timeline(info,recovery_plan,recovery_root,model_file,
+                sample_fps=sample_fps,batch_size=batch_size,checkpoint=checkpoint,use_cache=use_cache,
+                mask_video_range=mask_video_range,progress=progress,interrupt=interrupt),emit,interrupt)
     project = assemble_projects(projects, plan, info)
     if project:
         used = {record.get("stabilization_id") for region in report["regions"]

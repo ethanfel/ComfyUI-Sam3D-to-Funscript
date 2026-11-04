@@ -1,0 +1,60 @@
+import net from 'node:net';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {spawn} from 'node:child_process';import assert from 'node:assert/strict';
+const fixtureRoot=fs.mkdtempSync(path.join(os.tmpdir(),'motion-app-browser-'));
+const reservation=net.createServer();await new Promise(r=>reservation.listen(0,'127.0.0.1',r));const appPort=reservation.address().port;await new Promise(r=>reservation.close(r));
+const fixture=spawn(process.env.S3F_TEST_PYTHON||'python',['tests/motion_app_fixture.py',fixtureRoot,String(appPort)],{stdio:'ignore'});
+const base=`http://127.0.0.1:${appPort}`;
+const profile=fs.mkdtempSync(path.join(os.tmpdir(),'motion-chrome-')),chrome=spawn('/opt/google/chrome/chrome',['--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--no-first-run','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore'});
+const pause=ms=>new Promise(r=>setTimeout(r,ms));async function until(fn,label){for(let i=0;i<400;i++){if(await fn())return;await pause(50)}throw Error('Timeout '+label)}
+let ws,port;const errors=[];
+try{await until(async()=>{try{return (await fetch(base+'/api/status')).ok}catch{return false}},'fixture');await until(()=>{try{port=fs.readFileSync(path.join(profile,'DevToolsActivePort'),'utf8').split('\n')[0];return port}catch{return false}},'Chrome');const target=(await(await fetch(`http://127.0.0.1:${port}/json`)).json()).find(p=>p.type==='page');ws=new WebSocket(target.webSocketDebuggerUrl);await new Promise(r=>ws.addEventListener('open',r,{once:true}));let id=0;const pending=new Map();ws.addEventListener('message',event=>{const msg=JSON.parse(event.data);if(msg.id){pending.get(msg.id)?.(msg);pending.delete(msg.id)}else if(msg.method==='Runtime.exceptionThrown')errors.push(msg.params.exceptionDetails)});
+const call=(method,params={})=>new Promise((resolve,reject)=>{const n=++id;const timer=setTimeout(()=>reject(Error('CDP timeout')),20000);pending.set(n,msg=>{clearTimeout(timer);msg.error?reject(Error(JSON.stringify(msg.error))):resolve(msg.result)});ws.send(JSON.stringify({id:n,method,params}))});
+const run=async expression=>{const data=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true,userGesture:true});if(data.exceptionDetails)throw Error(JSON.stringify(data.exceptionDetails));return data.result.value};
+await call('Runtime.enable');await call('Page.enable');await call('Page.navigate',{url:base});
+const F="document.getElementById('workspace').contentWindow";
+await until(()=>run("!!document.getElementById('workspace')"),'app shell');
+await until(()=>run(`${F}.document.querySelectorAll('#clips option').length===2`),'library');
+const companion=await(await fetch(base+'/sam3d_funscript/companion')).json();
+assert.equal(companion.library.folder,await run(`${F}.s3fFolderIdentity().folder`),'Opening the app publishes its active library');
+await run(`${F}.document.getElementById('clips').selectedIndex=0;${F}.document.getElementById('clips').dispatchEvent(new Event('change'));${F}.document.getElementById('open').click()`);
+await until(()=>run(`window.s3fWorkspaceFrames?.().length===2&&window.s3fWorkspaceFrames().every(p=>p.window.s3fEditorReady)`),'editors');
+console.log('Editors opened',await run('window.s3fWorkspaceFrames().map(p=>p.key)'));
+await run('window.s3fWorkspaceFrames().find(p=>p.key.startsWith("timeline:")).window.s3fTimelineApply()');
+console.log('Timeline save acknowledged without ComfyUI');
+await run(`${F}.document.getElementById('note').value='Saved in the background';${F}.document.getElementById('note').dispatchEvent(new Event('input'))`);
+await until(()=>run(`!${F}.s3fHasUnsavedEdits()`),'review autosave');
+const identity=await run(`${F}.s3fFolderIdentity()`);
+const savedReview=await(await fetch(`${base}/sam3d_funscript/folders/${identity.folder}?clip=${identity.entry.id}`)).json();
+assert.equal(savedReview.entries[0].note,'Saved in the background');
+await run(`{const w=window.s3fWorkspaceFrames().find(p=>p.key.startsWith('timeline:')).window;const input=w.document.getElementById('regionName');input.value='Background settings';input.dispatchEvent(new Event('change'));}`);
+await until(()=>run(`!window.s3fWorkspaceFrames().find(p=>p.key.startsWith('timeline:')).window.s3fHasUnsavedEdits()`),'timeline autosave');
+const savedPlan=await(await fetch(`${base}/sam3d_funscript/timelines/${identity.entry.timeline}`)).json();
+assert.equal(savedPlan.plan.tracking[0].name,'Background settings');
+await until(()=>run(`!${F}.document.getElementById('approve-next').disabled`),'approval ready');
+await until(()=>run(`${F}.document.getElementById('prefetch-status').textContent==='Nearby clips ready'`),'next clip preloaded');
+await run(`window.nextEditors=[...${F}.document.querySelectorAll('iframe[data-prefetch]')].map(f=>f.contentWindow);for(const w of window.nextEditors){w.navigationRefreshes=0;const key=w.s3fUpdate?'s3fUpdate':'s3fTimelineLoad',original=w[key];w[key]=(...args)=>{w.navigationRefreshes++;return original(...args)}}`);
+const stale=process.env.S3F_TEST_STALE_NEXT==='1';
+if(stale){
+ const listing=JSON.parse(fs.readFileSync(path.join(fixtureRoot,'listing.json'))),next=listing.entries.find(e=>e.name==='two.mp4');
+ const url=`${base}/sam3d_funscript/editors/${next.editor_session}`,saved=await(await fetch(url)).json();
+ saved.project.scripts.L0.actions[0].pos=42;
+ assert((await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:saved.revision,project:saved.project})})).ok);
+}
+const advanceStarted=performance.now();
+await run(`${F}.document.getElementById('approve-next').click()`);
+await until(()=>run(`${F}.s3fFolderIdentity().entry?.name==='two.mp4'`),'Approve & Next');
+const saveAndOpenMs=performance.now()-advanceStarted;
+await until(()=>run(`!${F}.document.getElementById('approve-next').disabled&&![...${F}.document.querySelectorAll('#timeline-frame,#motion-frame')].some(el=>el.hasAttribute('aria-busy'))`),'next clip interactive');
+console.log(JSON.stringify({saveAndOpenMs:Math.round(saveAndOpenMs),interactiveMs:Math.round(performance.now()-advanceStarted)}));
+assert.equal(await run('window.s3fWorkspaceFrames().every(p=>window.nextEditors.includes(p.window))'),true,'Reuse the preloaded editor instances');
+const reloads=await run('window.nextEditors.map(w=>w.navigationRefreshes)');
+assert.equal(reloads.reduce((a,b)=>a+b,0),stale?1:0,'Only changed preloaded snapshots are refreshed');
+if(stale){const next=await run(`${F}.s3fFolderIdentity().entry`);const saved=await(await fetch(`${base}/sam3d_funscript/editors/${next.editor_session}`)).json();assert.equal(await run('window.s3fWorkspaceFrames().find(p=>p.key.startsWith("motion:")).window.s3fEditorRevision()'),saved.revision);}
+await until(()=>fs.existsSync(path.join(fixtureRoot,'videos/one.funscript')),'approval saved');
+assert(fs.existsSync(path.join(fixtureRoot,'videos/one.funscript')));
+assert.equal(errors.length,0,JSON.stringify(errors));
+console.log('Approve & Next wrote the reviewed script and opened the next clip.');
+await call('Page.navigate',{url:base+'/?'+new URLSearchParams({folder:identity.folder,view:'series'})});
+await until(()=>run(`document.getElementById('workspace')?.contentWindow?.location.search.includes('view=series')`),'series app link');
+assert.equal((await(await fetch(base+'/sam3d_funscript/companion')).json()).library.folder,identity.folder);
+console.log('Companion library and series links follow the standalone app.');
+}catch(error){console.error(error);if(ws){ws.send(JSON.stringify({id:999,method:'Runtime.evaluate',params:{expression:"JSON.stringify({error:document.getElementById('error')?.textContent,body:document.getElementById('workspace')?.contentDocument?.body.innerText.slice(-6000)})",returnByValue:true}}));ws.addEventListener('message',e=>{const m=JSON.parse(e.data);if(m.id===999)console.error(m.result?.result?.value)});await pause(500)}process.exitCode=1}finally{ws?.close();const exited=new Promise(r=>chrome.once('exit',r));chrome.kill('SIGTERM');await exited;fs.rmSync(profile,{recursive:true,force:true});const fixtureExit=new Promise(r=>fixture.once('exit',r));fixture.kill('SIGTERM');await fixtureExit;fs.rmSync(fixtureRoot,{recursive:true,force:true})}

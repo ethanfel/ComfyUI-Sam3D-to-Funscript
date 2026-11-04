@@ -14,6 +14,32 @@ import numpy as np
 
 
 class FolderStoreTests(unittest.TestCase):
+    def test_idle_poll_skips_scan_but_changes_and_explicit_refresh_do_not(self):
+        from sam3d_funscript.folder_store import ACTIVE
+        with patch('sam3d_funscript.folder_store.time.monotonic', return_value=120) as clock:
+            first = self.store.poll(self.folder)
+            token = first['poll_token']
+            with patch.object(self.store, 'scan', wraps=self.store.scan) as scan:
+                for _ in range(3):
+                    self.assertIsNone(self.store.poll(self.folder, token))
+                scan.assert_not_called()
+                entry = first['entries'][0]
+                self.store.review(self.folder, entry['id'], 4, 'New review', compact=True)
+                changed = self.store.poll(self.folder, token)
+                self.assertEqual(next(e for e in changed['entries'] if e['id'] == entry['id'])['quality'], 4)
+                self.assertNotEqual(changed['poll_token'], token)
+                token = changed['poll_token']
+                with patch.dict(ACTIVE, {entry['timeline']: 'running'}):
+                    running = self.store.poll(self.folder, token)
+                    self.assertTrue(next(e for e in running['entries'] if e['id'] == entry['id'])['processing'])
+                self.assertIsNotNone(self.store.poll(self.folder, running['poll_token']))
+                self.assertIsNotNone(self.store.poll(self.folder, token, refresh=True))
+                # A filesystem-only change is still found without a folder edit.
+                (self.videos / 'external.mp4').write_bytes((self.videos / 'a.mp4').read_bytes())
+                clock.return_value = 181
+                refreshed = self.store.poll(self.folder, token)
+                self.assertIn('external.mp4', [e['name'] for e in refreshed['entries']])
+
     def test_candidate_can_return_to_manual_pool_without_becoming_ignored(self):
         from test_draft_quality import automatic_draft
         entry=self.listing['entries'][0];clip=entry['id'];self.edited(entry)
@@ -524,6 +550,15 @@ class FolderStoreTests(unittest.TestCase):
             self.store.approve(self.folder, a['id'], saved['revision'], True, expected)
         originals[changed] = b'external edit'
         self.assertEqual({p: p.read_bytes() for p in self.videos.glob('*.funscript')}, originals)
+
+    def test_approval_reuses_loaded_editor_for_automatic_intensity(self):
+        entry=self.listing['entries'][0];editor=self.edited(entry)
+        with patch.object(self.store.editors,'read',wraps=self.store.editors.read) as read:
+            result=self.store.approve(self.folder,entry['id'],editor['revision'],compact=True)
+        read.assert_called_once_with(entry['editor_session'])
+        self.assertEqual(result['listing']['entries'][0]['status'],'approved')
+        self.assertEqual(result['listing']['entries'][0]['intensity_mode'],'auto')
+        self.assertGreater(result['listing']['entries'][0]['intensity'],0)
 
     def test_compact_review_actions_check_fresh_state_without_scans(self):
         a = self.listing['entries'][0]; saved = self.edited(a)

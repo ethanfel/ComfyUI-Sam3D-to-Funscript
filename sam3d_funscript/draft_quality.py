@@ -60,6 +60,11 @@ def candidate_evidence(project):
         groups.setdefault(key,[]).append(source)
         candidate=meta.get('automatic_candidate',{})
         if candidate.get('score_version')!=SCORE_VERSION or 'curve_features' not in candidate:
+            if meta.get('vision_fallback'):
+                from .automatic_fallback import image_candidate_review
+                g=project if source['geometry']=='base' else tl['geometries'][source['geometry']]
+                scores[source['id']]=image_candidate_review({**g, **data})
+                continue
             key=source['geometry']
             if key not in geometry:
                 g=project if key=='base' else tl['geometries'][key]
@@ -102,7 +107,13 @@ def reselect_main(project):
         region=old['data']['metadata']['processing_region'];auto=region['automatic']
         if region.get('locked') or not auto.get('suggest',True):continue
         preferred=auto.get('preferred_anchor','auto')
-        best=min(sources,key=lambda s:(preferred!='auto' and s['data']['config']['target_anchor']!=preferred,
+        eligible=[s for s in sources if scores[s['id']].get('eligible',True)]
+        reviewed={s['data']['metadata'].get('motion_review',{}).get('key') for s in eligible
+                  if s['data']['metadata'].get('motion_review',{}).get('accepted')}
+        eligible=[s for s in eligible if s['data']['metadata'].get('motion_review',{}).get('superseded_by') not in reviewed]
+        if not eligible:continue
+        best=min(eligible,key=lambda s:(preferred!='auto' and s['data']['config']['target_anchor']!=preferred,
+            s['data']['metadata'].get('motion_validation',{}).get('status')=='review',
             -scores[s['id']]['score'],bool(scores[s['id']]['review']),s['data']['config']['target_person'],s['data']['config']['target_anchor']))
         if best['id']!=old['id']:mapping[old['id']]=best['id']
     if not mapping or not main_uses_selection(project,selected):return None
@@ -152,6 +163,10 @@ def suggest_quality(project):
         data=source['data'];meta=data['metadata'];region=meta['processing_region'];candidate=scores[source['id']]
         ratings.append(scene_rating(candidate,data.get('metrics',{}).get('L0',{}).get('clipped_fraction',0)))
         reasons.extend(candidate['review'])
+        validation=meta.get('motion_validation',{})
+        if validation.get('status')=='review':
+            ratings[-1]=min(ratings[-1],2)
+            reasons.append('Visual timing unconfirmed: '+validation.get('reason','Review the sampled movement against the curve.'))
         if data.get('metrics',{}).get('L0',{}).get('clipped_fraction',0)>.05:reasons.append('Clipped movement needs review.')
         covered.extend(meta.get('processing_coverage',[]))
         if not region['automatic'].get('suggest',True):continue

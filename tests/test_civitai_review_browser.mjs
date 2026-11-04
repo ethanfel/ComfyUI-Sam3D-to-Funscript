@@ -5,7 +5,8 @@ import {spawn} from 'node:child_process';
 const root=path.resolve('.'),temp=fs.mkdtempSync(path.join(os.tmpdir(),'s3f-civitai-review-')),folder='f'.repeat(32);
 const locals=Object.fromEntries([1,2,3].map(id=>[String(id),[{id:String(id).repeat(32),name:`Neutral_civitai_${id}_original.mp4`,existing:[],status:'pending',category:'Example',processed:true,civitai_temporary:true}]]));
 let aside={},queue={stage:'complete',items:Object.entries(locals).map(([id,[entry]])=>({id,key:id,clip:entry.id,name:entry.name,category:'Example',state:'ready'}))},failAside=false;
-const library=()=>({folder,root:'/neutral',items:locals,set_aside:aside,categories:['Example'],ignored:[],downloads:{},token_configured:true,video_galleries:true,queue});
+const downloadRequests=[];let failQueueDownload=false;
+const library=()=>({queue_downloads:true,folder,root:'/neutral',items:locals,set_aside:aside,categories:['Example'],ignored:[],downloads:{},token_configured:true,video_galleries:true,queue});
 const server=http.createServer(async(req,res)=>{
  const url=new URL(req.url,'http://localhost');const send=(body,type='application/json')=>{res.setHeader('Content-Type',type);res.end(typeof body==='string'||Buffer.isBuffer(body)?body:JSON.stringify(body));};
  if(url.pathname.endsWith('/review.html'))return send(`<link rel="stylesheet" href="/assets/civitai-browser.css"><style>body{margin:20px;background:#192730;color:#dce7ef;font:14px sans-serif}.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}button,select,input{padding:8px}label{display:inline-flex;gap:6px;align-items:center}.hint{font-size:12px}[hidden]{display:none!important}</style><main id="root"></main><script type="module">import {civitaiBrowser} from '/assets/civitai-browser.mjs';window.hold=true;window.opened=[];window.processed=[];window.reviewVisible=false;let current=null;window.browser=civitaiBrowser(document.querySelector('main'),{folder:'${folder}',reviewMode(value){window.reviewVisible=value;},reviewState(){return {entry:current,ready:true}},refreshFolder(){},async openClip(id,options){opened.push(id);if(window.hold&&id==='${'1'.repeat(32)}')await new Promise(resolve=>window.release=resolve);current={id};},processClips(ids){processed.push(...ids);}});await browser.activate();window.ready=true;</script>`,'text/html');
@@ -13,6 +14,10 @@ const server=http.createServer(async(req,res)=>{
  if(req.method==='GET'&&url.pathname.endsWith('/'+folder))return send(library());
  if(url.pathname.endsWith('/queue')){
   let text='';for await(const part of req)text+=part;const body=JSON.parse(text);
+  if(body.action==='method'){queue.automatic_method=body.method;return send(queue);}
+  if(body.action==='include_drafts'){queue.items[0].state='waiting';queue.items[0].task='add_cotracker';queue.drafts_added=1;return send(queue);}
+  if(body.action==='download'){downloadRequests.push(body);if(failQueueDownload){res.statusCode=409;return send('A queue is already running.');}queue.download_only=true;queue.stage='running';return send(queue);}
+  if(body.action==='pause'){queue.pause=true;queue.stage='paused';return send(queue);}
   if(failAside){res.statusCode=500;return send('Temporary list save failure','text/plain');}
   for(const row of body.items){
    if(body.action==='set_aside'){aside[row.id]={...row,name:locals[row.id][0].name};queue.items=queue.items.filter(item=>item.id!==row.id);}
@@ -42,6 +47,48 @@ try{
  const ids=()=>inspect(`[...document.querySelectorAll('.civitai-card')].map(card=>card.dataset.id)`);
  const bottom=()=>inspect(`document.querySelector('#cv-more').scrollIntoView({block:'end'})`);
  const idle=()=>until(()=>inspect(`!document.querySelector('#cv-navigation').disabled`),'request finished');
+ // Download the waiting queue independently of the current page or selection.
+ await inspect("document.querySelector('[data-method]').value='cotracker';document.querySelector('[data-method]').dispatchEvent(new Event('change'))");
+ await until(()=>queue.automatic_method==='cotracker','queue method saved');
+ await click('cv-refresh');await idle();
+ assert.equal(await inspect("document.querySelector('[data-method]').value"),'cotracker');
+ const beforeInclude=structuredClone(queue);
+ assert.equal(await inspect("document.querySelector('[data-include-drafts]').disabled"),false);
+ await inspect("document.querySelector('[data-include-drafts]').click()");
+ await until(()=>inspect("document.querySelector('#cv-status').textContent.includes('1 existing drafts added')"),'draft inclusion');
+ assert.equal(await inspect("document.querySelector('[data-start]').disabled"),false,'Existing drafts can start a comparison without new clips');
+ assert.match(await inspect("document.querySelector('.cv-queue-list').textContent"),/Existing draft · waiting for CoTracker comparison/);
+ assert.deepEqual(await inspect('processed'),[],'Including drafts does not start inference');
+ queue=beforeInclude;await click('cv-refresh');await idle();
+ const beforeDownload=structuredClone(queue);
+ queue.items.push({id:'99',key:'download-99',name:'Not in this browser page',state:'waiting',clip:null,site:'civitai.red',category:'Example'});
+ await click('cv-refresh');await idle();
+ assert.equal(await inspect("document.getElementById('cv-selected').textContent"),'0 selected');
+ await inspect("document.querySelector('[data-download]').click()");await until(()=>downloadRequests.length===1,'queue download request');
+ await until(()=>inspect("document.querySelector('[data-status]').textContent.includes('Downloading missing clips')"),'download status');
+ assert.deepEqual(downloadRequests[0],{action:'download'});
+ assert.deepEqual(await inspect('processed'),[],'Downloading must never start inference');
+ assert.equal(await inspect("document.querySelector('[data-start]').disabled"),true,'Processing cannot start during downloads');
+ assert.equal(await inspect("document.querySelector('[data-include-drafts]').disabled"),true,'Pause before including drafts');
+ await inspect("document.querySelector('[data-pause]').click()");await until(()=>inspect("document.querySelector('[data-status]').textContent.includes('Downloads paused')"),'pause downloads');
+ queue.items.at(-1).clip='9'.repeat(32);queue.pause=false;queue.stage='paused';
+ await click('cv-refresh');await idle();
+ await until(()=>inspect("document.querySelector('.cv-queue-list').textContent.includes('Downloaded · waiting for processing')"),'downloaded queue row');
+ assert.match(await inspect("document.querySelector('.cv-queue-list').textContent"),/Downloaded · waiting for processing/);
+ assert.equal(queue.items.at(-1).state,'waiting');
+ failQueueDownload=true;await inspect("document.querySelector('[data-download]').click()");
+ await until(()=>inspect("document.getElementById('cv-status').textContent.includes('already running')"),'download failure');
+ assert.equal(queue.items.at(-1).clip,'9'.repeat(32),'A rejected start preserves downloaded clips');failQueueDownload=false;
+ queue=beforeDownload;await click('cv-refresh');await idle();
+ await call('Emulation.setDeviceMetricsOverride',{width:1800,height:1000,deviceScaleFactor:1,mobile:false});
+ assert.equal(await inspect("Math.abs(document.getElementById('cv-navigation').getBoundingClientRect().top-document.getElementById('cv-filter').getBoundingClientRect().top)<2"),true,'Navigation shares the filter row on wide screens');
+ assert.equal(await inspect("document.getElementById('cv-page-controls').hidden"),true,'Infinite scrolling has no empty pagination row');
+ await select('cv-navigation','pages');assert.equal(await inspect("document.getElementById('cv-page-controls').hidden"),false);
+ await select('cv-navigation','infinite');
+ if(process.env.S3F_TEST_SCREENSHOTS){fs.mkdirSync(process.env.S3F_TEST_SCREENSHOTS,{recursive:true});fs.writeFileSync(path.join(process.env.S3F_TEST_SCREENSHOTS,'queue-toolbar.png'),Buffer.from((await call('Page.captureScreenshot')).data,'base64'));}
+ await call('Emulation.setDeviceMetricsOverride',{width:700,height:1000,deviceScaleFactor:1,mobile:false});
+ assert.equal(await inspect('document.documentElement.scrollWidth<=innerWidth'),true,'Toolbar wraps within a narrow page');
+ await call('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
  // Queue management must work before opening even the first video.
  const originalQueue=structuredClone(queue);
  queue.items.push({id:'4',key:'4',name:'Already approved.mp4',state:'approved'},{id:'5',key:'5',name:'Waiting clip.mp4',state:'waiting'});

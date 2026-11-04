@@ -39,6 +39,40 @@ def add_alternative(project, anchor='right_hand', score=.78):
 
 
 class DraftQualityTests(unittest.TestCase):
+    def test_unconfirmed_visual_timing_cannot_be_a_high_star_draft(self):
+        project=automatic_draft()
+        project['timeline']['sources'][0]['data']['metadata']['motion_validation']=dict(status='review',reason='Movement is unclear.')
+        result=suggest_quality(project)
+        self.assertLessEqual(result['level'],2)
+        self.assertTrue(any('Visual timing unconfirmed' in r for r in result['reasons']))
+        self.assertEqual(review_pool({'auto_quality':result},'pending'),'manual')
+
+    def test_accepted_visual_correction_supersedes_its_original_curve(self):
+        project=automatic_draft();original=project['timeline']['sources'][0]
+        revised=add_alternative(project,'pelvis',original['data']['metadata']['automatic_candidate']['score']-.01)
+        original['data']['metadata']['motion_review']={'superseded_by':'verified'}
+        revised['data']['metadata']['motion_review']={'key':'verified','accepted':True}
+        result=reselect_main(project)
+        self.assertEqual(result['timeline']['main']['L0']['regions'][0]['source'],'alternative')
+        revised['data']['metadata']['motion_review']['accepted']=False
+        self.assertIsNone(reselect_main(project),'An unaccepted proposal cannot displace the better original')
+
+    def test_cotracker_generation_mode_allows_stronger_sam_candidate_to_win(self):
+        project=automatic_draft();source=project['timeline']['sources'][0]['data']
+        source['metadata']['processing_region']['automatic']['method']='cotracker'
+        source['metadata']['vision_fallback']={'version':1}
+        source['config']['target_anchor']='image_motion'
+        source['metadata']['automatic_candidate']['score']=.6
+        alternative=add_alternative(project,'pelvis',.9)
+        alternative['data']['metadata'].pop('vision_fallback')
+        revised=reselect_main(project)
+        self.assertIsNotNone(revised)
+        self.assertEqual(revised['timeline']['main']['L0']['regions'][0]['source'],'alternative')
+        for protection in ('edited','locked'):
+            project['timeline']['main']['L0'][protection]=True
+            self.assertIsNone(reselect_main(project))
+            project['timeline']['main']['L0'].pop(protection)
+
     def test_shortlist_requires_strong_main_ready_draft_and_finished_tags(self):
         decision={'auto_quality':{'version':VERSION,'selection_best':True,'selection_clear':True,'level':4,'main_ready':True,'scenes':1},'auto_tags':'complete'}
         self.assertEqual(review_pool(decision,'pending'),'candidate')

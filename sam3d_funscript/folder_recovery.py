@@ -7,8 +7,20 @@ from pathlib import Path
 import sqlite3
 import uuid
 from contextlib import closing
+from collections import OrderedDict
+import threading
 
 RECOVERY_ROOTS = {}
+CONFIRMED = OrderedDict()
+CONFIRMED_LOCK = threading.RLock()
+
+
+def recovery_stamp(path):
+    try:
+        s=path.stat()
+        return (s.st_ino,s.st_mtime_ns,s.st_ctime_ns,s.st_size)
+    except FileNotFoundError:
+        return None
 
 
 def configure_recovery(output, directory):
@@ -36,10 +48,17 @@ def validate(payload, folder):
     return state
 
 
-def remember(directory, folder, payload):
-    validate(payload, folder)
+def remember(directory, folder, payload, *, validated=False):
+    if not validated: validate(payload, folder)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     checksum = hashlib.sha256(payload).hexdigest()
+    database=directory/'folders.sqlite3'
+    key=(str(database.absolute()),folder)
+    with CONFIRMED_LOCK:
+        signature=recovery_stamp(database)
+        if signature is not None and CONFIRMED.get(key)==(checksum,signature):
+            CONFIRMED.move_to_end(key)
+            return
     try:
         with closing(sqlite3.connect(directory / 'folders.sqlite3', timeout=30)) as connection, connection:
             connection.execute('PRAGMA synchronous=FULL')
@@ -49,6 +68,10 @@ def remember(directory, folder, payload):
                 WHERE checksum<>excluded.checksum OR payload<>excluded.payload''', (folder, checksum, payload))
     except sqlite3.Error as error:
         raise OSError(f'Could not save the local folder/queue recovery copy in {directory}: {error}') from error
+    with CONFIRMED_LOCK:
+        CONFIRMED[key]=(checksum,recovery_stamp(database))
+        CONFIRMED.move_to_end(key)
+        while len(CONFIRMED)>128:CONFIRMED.popitem(last=False)
 
 
 def saved(directory, folder):
@@ -98,7 +121,7 @@ def read_record(path, directory):
         replace_record(path, backup)
         logging.warning('Restored folder %s and its saved queue from %s', folder, directory)
         return validate(backup, folder)
-    remember(directory, folder, payload)
+    remember(directory, folder, payload, validated=True)
     return state
 
 
@@ -107,4 +130,4 @@ def write_record(path, directory, state):
     validate(payload, path.stem)
     replace_record(path, payload)
     # A write succeeds only after its independent local recovery copy commits.
-    remember(directory, path.stem, payload)
+    remember(directory, path.stem, payload, validated=True)

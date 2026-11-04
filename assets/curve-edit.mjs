@@ -1,5 +1,14 @@
 import {evaluate, roundEven, validateReference, reduceActions} from "./curve.mjs";
 
+// Delete authored knots, not video time. Retained neighbors connect linearly;
+// keep the two outer anchors so clearing a whole track leaves a valid script.
+export function deleteSelectedPoints(actions, start, end, {unbounded=false}={}) {
+    validateReference({actions},{unbounded});
+    if(![start,end].every(Number.isFinite)||start<0||end<start)throw new Error('Select a time range to delete points.');
+    const kept=actions.filter((p,i)=>i===0||i===actions.length-1||p.at<start||p.at>end);
+    return {actions:kept.map(p=>({...p})),removed:actions.length-kept.length};
+}
+
 // Map each half-stroke by its measured progress, not by elapsed time: a slow
 // approach, sharp reversal or plateau keeps its timing and shape. Hysteresis
 // prevents small tracking jitters from becoming full-height strokes.

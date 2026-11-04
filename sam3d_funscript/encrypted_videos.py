@@ -47,7 +47,7 @@ def context(key, salt, nonce, *, tag=None):
     return value.decryptor() if tag is not None else value.encryptor()
 
 
-def encrypt_video(source, bundle, key, metadata, progress=lambda n: None):
+def encrypt_video(source, bundle, key, metadata, progress=lambda n: None, *, checksum=None):
     """Bounded RAM; the only on-disk output is authenticated ciphertext."""
     validate_key(key)
     source, bundle = Path(source), Path(bundle)
@@ -56,7 +56,7 @@ def encrypt_video(source, bundle, key, metadata, progress=lambda n: None):
     before = stamp(source)
     if not 0 < before['size'] <= MAX_VIDEO_BYTES:
         raise ValueError('Videos must be nonempty and at most 63 GiB each.')
-    checksum = digest_file(source)
+    checksum = checksum or digest_file(source)
     audio_only = metadata.get('kind') == 'foley' and source.suffix.lower() == '.flac'
     details = dict(metadata, schema=VIDEO_SCHEMA, file='audio.flac' if audio_only else 'video'+source.suffix.lower(),
                    bytes=before['size'], sha256=checksum)
@@ -142,17 +142,24 @@ def read_video(bundle, key, *, output=None, progress=lambda n: None):
         return metadata
 
 
-def decrypt_video(bundle, destination, key):
+def decrypt_video(bundle, destination, key, *, index_entry=None):
     """Expose restored files only after successful authentication and checksums."""
     destination = Path(destination)
     if destination.exists() or destination.is_symlink():
         raise ValueError('Choose a new decrypted video directory.')
+    if index_entry is not None and digest_file(bundle) != index_entry['sha256']:
+        raise ValueError('Video bundle does not match its encrypted index.')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.s3f-decrypt-', dir=destination.parent) as temporary:
         stage = Path(temporary)
         with (stage/'video').open('xb') as out:
             os.chmod(stage/'video', 0o600)
             details = read_video(bundle, key, output=out)
+        if index_entry is not None:
+            latest = index_entry['metadata']
+            if any(latest.get(field) != details[field] for field in ('schema','file','bytes','sha256')):
+                raise ValueError('Video content does not match its encrypted index.')
+            details = latest
         (stage/'video').rename(stage/details['file'])
         (stage/'metadata.json').write_bytes(json_bytes(details))
         # mkdir is exclusive: never replace an existing user's destination.
@@ -278,6 +285,19 @@ def remote_files(repo):
     return files
 
 
+def media_content(row, before, vault):
+    """Cache hashes by file identity, independently of names and classifications."""
+    signature = hashlib.sha256(json_bytes(dict(source=before, metadata=row['metadata']))).hexdigest()
+    stamp_key = hashlib.sha256(json_bytes(before)).hexdigest()
+    cached = vault.get('hashes', {}).get(stamp_key)
+    legacy = vault['files'].get(signature)
+    checksum = cached or (legacy['metadata']['sha256'] if legacy else digest_file(row['path']))
+    if stamp(row['path']) != before or row.get('expected_sha256', checksum) != checksum:
+        raise ValueError('Media changed while checking its content. Retry after editing finishes.')
+    vault.setdefault('hashes', {})[stamp_key] = checksum
+    return signature, checksum
+
+
 def upload_videos(store, folder, repo, key, temporary, receipts, update, *, simulate=False):
     validate_key(key)
     update(stage='scanning', videos=True)
@@ -287,26 +307,26 @@ def upload_videos(store, folder, repo, key, temporary, receipts, update, *, simu
                   alternates=sum(row['metadata']['kind']=='alternate' for row in rows),
                   foley=sum(row['metadata']['kind']=='foley' for row in rows), skipped=skipped)
     update(summary=counts)
-    if not rows: return counts
+    if not rows and not receipts.is_file(): return counts
     state, vault = receipt_vault(receipts, key)
     remote = {} if simulate else remote_files(repo)
     sources = []
-    for row in rows:
+    by_content = {(item['metadata']['sha256'], item['metadata']['file']):item for item in vault['files'].values()
+                  if remote.get(item['bundle']) == item['sha256']}
+    for number, row in enumerate(rows, 1):
         before = stamp(row['path'])
-        signature = hashlib.sha256(json_bytes(dict(source=before, metadata=row['metadata']))).hexdigest()
-        sources.append((row, before, signature))
-    current_signatures = {signature for _,_,signature in sources}
+        update(stage='scanning', current=number, summary=counts)
+        signature, checksum = media_content(row, before, vault)
+        sources.append((row, before, signature, checksum))
+    current_signatures = {signature for _,_,signature,_ in sources}
     batch = Path(temporary)/'encrypted-videos';batch.mkdir(mode=0o700)
     (batch/'bundles').mkdir();(batch/CARD_PATH).write_bytes(CARD)
-    pending = []; published = {}; size = 0
+    pending = []; published = {}; size = 0; catalog = {}
     def commit():
         nonlocal size, published
         index = f'bundles/{uuid.uuid4().hex}.s3fenc'
-        additions = dict(pending)
-        catalog = {**vault['files'], **additions}
-        # Only include receipts still represented in the remote manifest.
-        rows = [row for signature,row in catalog.items() if signature in current_signatures
-                and (signature in additions or remote.get(row['bundle']) == row['sha256'])]
+        # Include only this scan's locations, with their current metadata.
+        rows = list(catalog.values())
         encrypt_index(rows, batch/index, key)
         if read_index(batch/index, key)['files'] != rows: raise ValueError('Video index verification failed.')
         files = {CARD_PATH:hashlib.sha256(CARD).hexdigest(), **{row['bundle']:row['sha256'] for _,row in pending}}
@@ -316,21 +336,25 @@ def upload_videos(store, folder, repo, key, temporary, receipts, update, *, simu
             update(stage='uploading', summary=counts, file_bytes=0, file_total=0)
             published = publish_encrypted_dataset(batch, repo)
             published['video_index'] = index
-            for signature, row in pending: vault['files'][signature] = row
+            vault['files'].update(catalog)
             remote.update(files)
             vault['video_index'] = index; vault['commit'] = published['commit']
-            vault['catalog_signatures'] = sorted(current_signatures)
+            vault.setdefault('indexes', []).append(index)
+            vault['catalog_signatures'] = sorted(catalog)
             atomic_json(receipts, state)  # Each successful batch survives later failures/restarts.
             counts['uploaded'] += len(pending)
             update(summary=counts, commit=published['commit'])
         for _, row in pending: (batch/row['bundle']).unlink()
         (batch/index).unlink()
         pending.clear(); size = 0
-    for index, (row, before, signature) in enumerate(sources):
+    for index, (row, before, signature, checksum) in enumerate(sources):
         path = row['path']
         if stamp(path) != before: raise ValueError('Video changed before upload. Retry when it is no longer being edited.')
-        prior = vault['files'].get(signature)
-        if not simulate and prior and remote.get(prior['bundle']) == prior['sha256']:
+        filename = 'audio.flac' if row['metadata'].get('kind') == 'foley' and path.suffix.lower() == '.flac' else 'video'+path.suffix.lower()
+        prior = by_content.get((checksum, filename))
+        if not simulate and prior:
+            details = dict(row['metadata'], schema=VIDEO_SCHEMA, file=filename, bytes=before['size'], sha256=checksum)
+            catalog[signature] = dict(bundle=prior['bundle'], sha256=prior['sha256'], metadata=details)
             counts['unchanged'] += 1; counts['checked'] += 1; update(summary=counts); continue
         if pending and size+before['size'] > BATCH_BYTES: commit()
         bundle = f'bundles/{uuid.uuid4().hex}.s3fenc'
@@ -340,18 +364,23 @@ def upload_videos(store, folder, repo, key, temporary, receipts, update, *, simu
             if now-last[0] >= 1:
                 update(file_bytes=count, file_total=before['size']);last[0]=now
         update(stage='encrypting', summary=counts, current=index+1, file_bytes=0, file_total=before['size'])
-        details = encrypt_video(path, batch/bundle, key, row['metadata'], progress)
-        if stamp(path) != before or row.get('expected_sha256', details['sha256']) != details['sha256']:
+        details = encrypt_video(path, batch/bundle, key, row['metadata'], progress, checksum=checksum)
+        if stamp(path) != before or checksum != details['sha256']:
             raise ValueError('Video changed before upload. Retry when it is no longer being edited.')
         update(stage='verifying', file_bytes=0);last[0]=0
         if read_video(batch/bundle, key, progress=progress) != details:
             raise ValueError('Video encryption verification failed.')
         encrypted_size = (batch/bundle).stat().st_size
-        pending.append((signature, dict(bundle=bundle, sha256=digest_file(batch/bundle), metadata=details)))
+        item = dict(bundle=bundle, sha256=digest_file(batch/bundle), metadata=details)
+        catalog[signature] = item
+        by_content[(checksum, filename)] = item
+        pending.append((signature, item))
         counts['checked'] += 1;counts['encrypted_bytes'] += encrypted_size;size += encrypted_size
         if size >= BATCH_BYTES or len(pending) >= BATCH_FILES: commit()
     # Removing an audio classification can change the index without changing
     # any remaining media. Publish that metadata without re-uploading videos.
-    if pending or not simulate and vault.get('catalog_signatures') != sorted(current_signatures): commit()
+    if pending or not simulate and (vault.get('catalog_signatures') != sorted(current_signatures)
+                                   or vault.get('video_index') not in remote): commit()
+    if not simulate: atomic_json(receipts, state)
     return {**counts, **({k:v for k,v in published.items() if k != 'bundles'} if published else {}),
             **({'video_index':vault['video_index'], 'commit':vault['commit']} if not simulate and vault.get('video_index') in remote else {})}

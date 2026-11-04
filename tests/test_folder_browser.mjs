@@ -8,9 +8,11 @@ const sidecarGenerations=new Map();
 const scriptVersions=e=>Object.fromEntries(e.existing.map(name=>[name,`${e.id}:${sidecarGenerations.get(e.id)||0}`]));
 let queued=false,failSave=false,batchPrompt=null,batchRunning=false,batchComplete=false,batch=null;const versions=Object.fromEntries(entries.map(e=>[e.id,[]]));let preset=null;const writes=[],requests=[];
 let holdReview=false;const heldReviews=[];
+let holdPreset=true;const heldPresets=[];
 let holdAnalysis=false;const heldAnalyses=[];
 let analysisSuggestion=null;
 let failBulkLabels=false;
+let failFoleySave=false;
 let datasetState={repo:'tester/Example',use_folder_approval:false,video_metadata:true,encryption_supported:true,encryption_available:true,categories:['Example month','Other month'],available:true,authenticated:true,busy:false,job:{stage:'idle'},last_upload:null};
 const datasetSnapshots=[];
 let tagState={incremental:true,stage:'complete',completed:170,total:170,errors:[],source:'both',frames:3,threshold:.35,site:'civitai.red'};
@@ -71,6 +73,9 @@ const server=http.createServer(async(req,res)=>{
  if(url.pathname==='/queue')return json({queue_running:queued?[[0,'job',{'9':{class_type:'S3F_FolderTimeline',inputs:{folder_path:'/neutral/videos'}}}]]:batchRunning?[[0,'bulk-job',batchPrompt.output]]:[],queue_pending:[]});
  if(url.pathname===`/sam3d_funscript/folders/${folder}`){const clip=url.searchParams.get('clip');requests.push({action:clip&&!legacyFolderAPI?'clip-status':'scan',clip,refresh:url.searchParams.get('refresh')});return json(clip&&!legacyFolderAPI?clipListing(entries.find(e=>e.id===clip)):listing());}
  if(url.pathname===`/sam3d_funscript/civitai/${folder}`)return json(cvLibrary());
+ if(url.pathname===`/sam3d_funscript/series/${folder}/status`)return json({settings:{stages:[],threshold:.85,auto_create:true},categories:[],authors:[],entries:[],series:{},job:{stage:'idle',groups:[],done:0,total:0,errors:[]}});
+ if(url.pathname===`/sam3d_funscript/categories/${folder}/rules`)return json({categories:[],job:{stage:'idle',items:[]}});
+ if(url.pathname===`/sam3d_funscript/categories/${folder}/status`)return json({categories:[],entries:entries.map(e=>({clip:e.id,name:e.name,tags:[],categories:[],folder_category:'',ignored:false,speech_state:'missing',transcript:'',word_count:0})),existing_paths:[],speech_settings:{speech_model:'large-v3',speech_language:'',speech_detection:'detailed'},job:{stage:'idle',items:[]}});
  if(url.pathname===`/sam3d_funscript/h3/${folder}/image`)return send('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="160"><rect width="120" height="160" fill="#486a75"/></svg>','image/svg+xml');
  if(url.pathname===`/sam3d_funscript/h3/${folder}/probe`){
   let data='';for await(const chunk of req)data+=chunk;const probeBody=JSON.parse(data);requests.push({action:'h3-probe',...probeBody});
@@ -142,7 +147,7 @@ const server=http.createServer(async(req,res)=>{
   if(action==='restore_version'){const state=states[e.editor_session];assert.equal(body.revision,state.revision);state.project.scripts=structuredClone(versions[e.id].find(v=>v.id===body.version).scripts);state.revision++;return json({revision:state.revision});}
   if(action==='rate_version'){Object.assign(versions[e.id].find(v=>v.id===body.version),{name:body.name,quality:body.quality,note:body.note});return json(versions[e.id]);}
   if(action==='preflight')return json({ok:true,checks:['Fixture models present'],errors:[]});
-  if(action==='preset'){if(body.settings)preset=body.settings;return json({settings:preset,subfolder:preset?'sub':null});}
+  if(action==='preset'){if(holdPreset)await new Promise(resolve=>heldPresets.push(resolve));if(body.settings)preset=body.settings;return json({settings:preset,subfolder:preset?'sub':null});}
   if(action==='pause')return json({pause_requested:true});
   if(action==='tags_status')return json(tagState);
   if(action==='dataset_status')return json(datasetState);
@@ -156,7 +161,10 @@ const server=http.createServer(async(req,res)=>{
    tagState={...tagState,...body,started_at:new Date().toISOString(),stage:'complete',completed:total,total,skipped:body.clip_ids.length-total,errors:[]};return json(tagState);
   }
   if(action==='manual_review'){assert.equal(body.signature,e.auto_quality.signature);e.manual_review=true;e.review_pool='manual';return json(clipListing(e));}
-  if(action==='review'){if(body.tags)e.tags=body.tags.map(t=>t.trim()).filter(Boolean).sort();e.quality=body.quality;e.note=body.note;if(body.audio_sync!==undefined)e.audio_sync=body.audio_sync;if(body.intensity!==undefined)e.intensity=body.intensity;if(body.intensity_mode){e.intensity_mode=body.intensity_mode;if(body.intensity_mode==='auto')e.intensity=intensityResult(e).level;}return json(mutationListing(body,e));}
+  if(action==='review'){
+   if(failFoleySave&&body.note.includes('[Foley needed]')){res.statusCode=503;return send('Foley mark storage unavailable','text/plain');}
+   if(body.tags)e.tags=body.tags.map(t=>t.trim()).filter(Boolean).sort();e.quality=body.quality;e.note=body.note;if(body.audio_sync!==undefined)e.audio_sync=body.audio_sync;if(body.intensity!==undefined)e.intensity=body.intensity;if(body.intensity_mode){e.intensity_mode=body.intensity_mode;if(body.intensity_mode==='auto')e.intensity=intensityResult(e).level;}return json(mutationListing(body,e));
+  }
   if(action==='review_audio_sync'){
    if(failBulkLabels){res.statusCode=503;return send('Label save unavailable','text/plain');}
    const chosen=entries.filter(e=>body.clip_ids.includes(e.id)),updated=chosen.filter(e=>e.audio_sync!==body.audio_sync).length;
@@ -174,7 +182,7 @@ const server=http.createServer(async(req,res)=>{
    assert.ok(body.category?.trim(),'Temporary approval requires a destination');
    assert.equal(body.revision,states[e.editor_session].revision);sidecarGenerations.set(e.id,(sidecarGenerations.get(e.id)||0)+1);writes.push(structuredClone(states[e.editor_session].project));e.name=body.category+'/'+e.name.split('/').at(-1);e.status='approved';e.review_pool=null;e.existing=['approved.funscript'];e.civitai_temporary=false;states[e.editor_session].project.metadata.source.path=e.name;states[e.editor_session].revision++;
    const item=clipQueue.items.find(i=>i.clip===e.id);if(item)Object.assign(item,{state:'approved',name:e.name,note:'Approved video and funscripts saved.'});
-   return json({files:['approved.funscript'],listing:listing(),relocated:true,script_versions:scriptVersions(e)});
+   return json({files:['approved.funscript'],listing:mutationListing(body,e),relocated:true,script_versions:scriptVersions(e)});
   }
   if(action==='civitai_category'){
    if(categoryConflict){res.statusCode=409;return send('This category already has a matching video or script. Choose another category.','text/plain');}
@@ -220,6 +228,10 @@ try{
  const T=e=>`window.s3fWorkspaceFrames().find(p=>p.key==='timeline:${e.timeline}').window`,M=e=>`window.s3fWorkspaceFrames().find(p=>p.key==='motion:${e.editor_session}').window`;
  await until(()=>inspect(`window.s3fWorkspaceFrames?.().length===3&&${F}.document.querySelectorAll('#clips option').length===3&&${M(entries[0])}.ready&&${T(entries[0])}.ready`),'folder tools');
  await until(()=>inspect(`${F}.document.querySelectorAll('[aria-busy=true]').length===0`),'initial editor reveal');
+ await until(()=>heldPresets.length>0,'initial preset request');
+ assert.match(await inspect(`${F}.document.querySelector('#status').textContent`),/Library loaded/,'A delayed preset cannot leave the library in scanning status');
+ assert.match(await inspect(`${F}.document.querySelector('#preset-origin').textContent`),/Loading saved folder settings/);
+ holdPreset=false;for(const resolve of heldPresets.splice(0))resolve();
  assert.deepEqual(await inspect("[...document.querySelectorAll('#tabs button')].map(b=>b.textContent)"),['Folder']);
  if(process.env.S3F_TEST_BROWSER_HOST==='0.0.0.0'){
   assert.equal(await inspect(`${F}.isSecureContext`),false);
@@ -275,6 +287,10 @@ try{
  entries[0].auto_quality={...cleanSuggestion,selection_clear:false,clean:false,reasons:['Right hand and pelvis score similarly. Compare these sources in Motion Studio.']};
  await inspect(`${F}.s3fReconnect()`);
  assert.equal(await inspect(`${F}.document.getElementById('auto-quality-reason').textContent`),'Ready to review · '+entries[0].auto_quality.reasons[0],'Main-ready text cannot hide an ambiguous source warning');
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-notes').open`),false,'Review explanations start collapsed');
+ await inspect(`${F}.document.getElementById('clip-review-details').open=true;${F}.document.getElementById('auto-quality-notes').open=true`);
+ assert.equal(await inspect(`${F}.document.getElementById('auto-quality-reason').getBoundingClientRect().height>0`),true,'The full explanation remains available');
+ await inspect(`${F}.document.getElementById('auto-quality-notes').open=false`);
  entries[0].auto_quality=cleanSuggestion;await inspect(`${F}.s3fReconnect()`);
  await selectValue('auto-quality-filter','5');
  assert.equal(await inspect(`${F}.document.querySelectorAll('#clips option').length`),1);
@@ -359,7 +375,7 @@ try{
  await click('pool-all');
  entries[0].review_pool='candidate';entries[0].auto_quality=cleanSuggestion;
  entries[1].review_pool='manual';entries[1].auto_quality=secondSuggestion;
- await inspect(`${F}.s3fReconnect()`);await selectValue('clips',entries[0].id);
+ await inspect(`${F}.s3fReconnect()`);await until(()=>inspect(`!${F}.document.getElementById('clips').disabled`),'clip picker ready after pool change');await selectValue('clips',entries[0].id);
  await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[0].id}'&&!${F}.document.getElementById('auto-quality-current').disabled`),'candidate restored');
  // A curated pass has two outcomes; neither reruns detection.
  await click('pool-candidate');
@@ -406,6 +422,79 @@ try{
  await click('pool-all');
  for(const entry of entries.slice(0,2)){entry.status='pending';entry.quality=0;entry.existing=[];}
  writes.length=0;
+ // Completed queue passes are reviewable without opening drafts that will change.
+ entries[0].review_pool=entries[1].review_pool='manual';
+ entries[0].queue_state='waiting';entries[1].queue_state='ready';entries[2].queue_state='error';
+ await inspect(`${F}.s3fReconnect()`);await until(()=>inspect(`!${F}.document.getElementById('clips').disabled`),'clip picker ready after pool change');await selectValue('clips',entries[0].id);
+ await until(()=>inspect(`${F}.document.querySelector('#clips').value==='${entries[0].id}'&&!${F}.document.querySelector('#review').disabled`),'queued draft open before filtering');
+ await selectValue('queue-review-filter','finished');await click('pool-manual');
+ const queueReviewIds=()=>inspect(`[...${F}.document.querySelector('#clips').options].map(o=>o.value)`);
+ assert.deepEqual(await queueReviewIds(),[entries[1].id],'Finished filter excludes drafts waiting for reprocessing');
+ assert.equal(await inspect(`${F}.document.querySelector('#pool-manual').textContent`),'Manual drafts · 1','Review count reflects finished queue entries');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true,'The previously open queued draft is not presented for review');
+ await selectValue('clips',entries[1].id);await until(()=>inspect(`!${F}.document.querySelector('#review').disabled`),'finished queue draft opened');
+ assert.match(await inspect(`${F}.document.querySelector('#detail').textContent`),/Queue pass finished/);
+ await screenshot('finished-queue-review','header');
+ for(const state of ['downloading','processing','error','interrupted','deferred','approved',null]){
+  entries[0].queue_state=state;await inspect(`${F}.s3fReconnect()`);
+  assert.deepEqual(await queueReviewIds(),[entries[1].id],`${state} is not a finished review pass`);
+ }
+ entries[0].queue_state='ready';await inspect(`${F}.s3fReconnect()`);
+ assert.deepEqual(await queueReviewIds(),entries.slice(0,2).map(e=>e.id),'Newly finished drafts appear on refresh');
+ await until(()=>inspect(`!${F}.document.querySelector('#motion-frame').hasAttribute('aria-busy')`),'review editor ready before processing');
+ await inspect(`window.processingReviewFrame=${F}.document.querySelector('#motion-frame iframe:not([data-prefetch])')`);
+ entries[1].processing=true;await inspect(`${F}.s3fReconnect()`);
+ assert.deepEqual(await queueReviewIds(),[entries[1].id,entries[0].id],'The open processing clip is retained ahead of the finished list');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),false,'Processing must not hide the open clip’s editor');
+ assert.equal(await inspect(`${F}.document.querySelector('#approve-next').disabled`),true,'Approval waits for the current clip to finish');
+ assert.equal(await inspect(`${F}.document.querySelector('#pool-manual').textContent`),'Manual drafts · 1','Other unfinished clips stay excluded from the review count');
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),false,'Repeated polling keeps the editor visible');
+ assert.equal(await inspect(`${F}.document.querySelector('#motion-frame iframe:not([data-prefetch])')===window.processingReviewFrame`),true,'Processing retains the same editor instance');
+ entries[1].processing=false;entries[0].queue_state='waiting';
+ await inspect(`${F}.s3fReconnect()`);
+ await until(()=>inspect(`!${F}.document.querySelector('#approve-next').disabled`),'approval resumes after processing');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),false);
+ await selectValue('queue-review-filter','all');
+ assert.deepEqual(await queueReviewIds(),entries.slice(0,2).map(e=>e.id));
+ assert.match(await inspect(`${F}.document.querySelector('#clips').options[0].textContent`),/Draft queued for reprocessing/);
+ assert.equal(await inspect(`${F}.localStorage.getItem('s3f-folder-queue-review:${folder}')`),'all','Queue review choice persists in this browser');
+ await click('pool-all');
+ // Marking Foley is durable metadata only. Approval must wait if that save fails.
+ const foleyNotes=entries.map(e=>e.note),foleyTags=structuredClone(entries[0].tags),promptBeforeFoley=batchPrompt;
+ entries[0].queue_state=entries[1].queue_state='ready';await inspect(`${F}.s3fReconnect()`);
+ await selectValue('clips',entries[0].id);await until(()=>inspect(`!${F}.document.querySelector('#mark-foley').disabled`),'clip ready for Foley mark');
+ await inspect(`${F}.document.querySelector('#note').value='Keep this review note';${F}.document.querySelector('#note').dispatchEvent(new Event('input'))`);
+ failFoleySave=true;await click('mark-foley');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent.includes('Foley mark storage unavailable')&&!${F}.document.querySelector('#approve-next').disabled`),'failed Foley mark is visible');
+ const approvalsBeforeFoley=writes.length;await click('approve-next');
+ await until(()=>inspect(`!${F}.document.querySelector('#approve-next').disabled`),'approval waits for Foley reminder save');
+ assert.equal(writes.length,approvalsBeforeFoley,'An unsaved Foley reminder cannot be lost by approval and navigation');
+ assert.equal(entries[0].status,'pending');
+ failFoleySave=false;await click('review');
+ await until(()=>entries[0].note==='Keep this review note\n[Foley needed]','Foley reminder persisted through existing review API');
+ assert.deepEqual(entries[0].tags,foleyTags,'Foley reminders do not become content tags');
+ assert.equal(await inspect(`${F}.document.querySelector('#note').value`),'Keep this review note','Reminder storage is separate from displayed review text');
+ await screenshot('mark-for-foley','#current');
+ await until(()=>inspect(`!${F}.document.querySelector('#approve-next').disabled`),'Foley mark saved before approval');
+ await click('approve-next');await until(()=>entries[0].status==='approved'&&inspect(`${F}.document.querySelector('#clips').value==='${entries[1].id}'&&!${F}.document.querySelector('#mark-foley').disabled`),'marked script approved and next clip opened');
+ assert.equal(await inspect(`${F}.document.querySelector('#mark-foley').checked`),false,'Foley mark does not carry to the next clip');
+ assert.equal(entries[0].note,'Keep this review note\n[Foley needed]');
+ entries[0].queue_state='approved';await inspect(`${F}.s3fReconnect()`);await selectValue('queue-review-filter','finished');
+ await click('pool-foley');await until(()=>inspect(`${F}.document.querySelector('#clips').value==='${entries[0].id}'&&!${F}.document.querySelector('#mark-foley').disabled`),'approved clip found in Foley later');
+ assert.deepEqual(await queueReviewIds(),[entries[0].id],'Foley later includes approved clips outside the finished queue filter');
+ assert.equal(await inspect(`${F}.document.querySelector('#queue-review-filter').disabled`),true,'The Foley list clearly includes all marked clips');
+ entries[0].note=entries[0].note.replace('\n',''); // An older tab's single-line note input.
+ await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#mark-foley').checked`),true,'Saved Foley mark survives older clients removing the line separator');
+ await click('mark-foley');await until(()=>entries[0].note==='Keep this review note','Foley mark cleared without deleting review text');
+ assert.equal(batchPrompt,promptBeforeFoley,'Mark, approve and unmark do not submit GPU work');
+ await until(()=>inspect(`!${F}.document.querySelector('#pool-all').disabled`),'Foley unmark saved');
+ await click('pool-all');await until(()=>inspect(`!${F}.document.querySelector('#queue-review-filter').disabled`),'return from Foley list');
+ await selectValue('queue-review-filter','all');
+ entries[0].status='pending';entries[0].existing=[];writes.length=0;
+ entries.forEach((e,i)=>e.note=foleyNotes[i]);
+ for(const entry of entries){delete entry.queue_state;delete entry.processing;}
  for(const entry of entries){delete entry.auto_quality;delete entry.tags;delete entry.tag_sources;delete entry.review_pool;}
  await inspect(`${F}.s3fReconnect()`);
  await selectValue('clips',entries[0].id);await until(()=>inspect(`${F}.document.getElementById('clips').value==='${entries[0].id}'&&!${F}.document.getElementById('review').disabled`),'initial clip restored');
@@ -437,6 +526,14 @@ try{
  assert.equal(await inspect(`${F}.document.querySelector('#result').hidden`),true);
  assert.equal(await inspect(`${F}.document.querySelector('#autoplay').checked`),false);
  await inspect(`window.savedTimeline=${T(entries[0])};window.savedMotion=${M(entries[0])};${F}.s3fFolderViewerReady(window.savedMotion)`);
+ await inspect(`(async()=>{
+   const {linkedPlayhead}=await import('/sam3d_funscript/assets/video-preview.mjs');
+   for(const win of [window.savedTimeline,window.savedMotion]){
+     win.testPlayhead={source:{path:'a.mp4'},timeline:'${entries[0].timeline}',editor:'${entries[0].editor_session}',time_ms:0};
+     linkedPlayhead({read:()=>win.testPlayhead,seek:time=>{win.testPlayhead.time_ms=time}},win);
+   }
+   window.savedTimeline.testPlayhead.time_ms=750;
+ })()`);
  assert.equal(await inspect(`${M(entries[0])}.autoplayCalls||0`),0,'Loading Motion Studio does not start playback');
  await inspect(`window.savedTimeline.s3fPausePreview=()=>{window.savedTimeline.previewPaused=true;}`);
  assert.equal(await startMedia(T(entries[0])),true);
@@ -447,9 +544,12 @@ try{
  assert.equal(await mediaPlaying(T(entries[0])),false,'Switching tabs pauses Timeline');
  assert.equal(await inspect(`${T(entries[0])}.previewPaused`),true,'Pause cancels pending Timeline preview resumption');
  assert.equal(await mediaPlaying(M(entries[0])),false,'Switching tabs leaves Motion Studio paused');
+ assert.equal(await inspect(`${M(entries[0])}.testPlayhead.time_ms`),750,'Folder tabs carry Timeline position into Motion Studio');
+ await inspect(`${M(entries[0])}.testPlayhead.time_ms=1250`);
  assert.equal(await startMedia(M(entries[0])),true);
  await inspect(`${M(entries[0])}.edit(67)`);
  await click('timeline-tab');
+ assert.equal(await inspect(`${T(entries[0])}.testPlayhead.time_ms`),1250,'Folder tabs carry a curve position back into Timeline');
  assert.equal(await mediaPlaying(M(entries[0])),false,'Switching back pauses Motion Studio');
  assert.equal(await startMedia(M(entries[0])),false,'Hidden Motion Studio cannot start delayed playback');
  await click('motion-tab');
@@ -591,6 +691,12 @@ try{
  await inspect(`${F}.document.querySelector('#version-name').value='Dance draft';${F}.document.querySelector('#version-quality').value='5'`);await click('save-version');
  await until(()=>inspect(`${F}.document.querySelectorAll('#versions option').length===2&&!${F}.document.querySelector('#save-version').disabled`),'version saved');
  await inspect(`${F}.document.querySelector('#versions').value='v0';${F}.document.querySelector('#versions').dispatchEvent(new Event('change'))`);
+ const ratingRequests=requests.length,ratingWrites=writes.length;
+ await inspect(`${F}.document.querySelector('#version-quality').value='4'`);await click('rate-version');
+ await until(()=>inspect(`${F}.document.querySelector('#status').textContent==='Version saved.'&&!${F}.document.querySelector('#rate-version').disabled`),'version rated');
+ assert.equal(versions[entries[1].id][0].quality,4);
+ assert.equal(writes.length,ratingWrites,'Rating a version does not save the current editor');
+ assert.deepEqual(requests.slice(ratingRequests).filter(r=>['rate_version','issues','versions'].includes(r.action)).map(r=>r.action),['rate_version'],'Reuse the returned versions without repeating review analysis');
  await click('compare');await until(()=>inspect(`${M(entries[1])}.comparison?.name==='Dance draft'`),'version comparison');
  await until(()=>inspect(`!${F}.document.querySelector('#restore-version').disabled`),'version restore ready');
  await inspect(`${M(entries[1])}.edit(53)`);await click('restore-version');
@@ -818,10 +924,15 @@ try{
  await inspect(`${M(entries[1])}.document.body.dispatchEvent(new (${M(entries[1])}.KeyboardEvent)('keydown',{key:'3',altKey:true,bubbles:true}))`);
  await until(()=>entries[1].quality===3,'embedded rating shortcut');
  await until(()=>inspect(`!${F}.document.querySelector('#approve-next').disabled`),'approve next ready');
+ const beforeAdvanceRequests=requests.length;
+ await inspect(`window.departingApprovalEditor=${M(entries[1])};window.departingApprovalUpdates=window.departingApprovalEditor.updated||0;window.departingApprovalTimeline=${T(entries[1])};window.departingApprovalLoads=window.departingApprovalTimeline.loaded||0;`);
  await click('approve-next');
- await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${entries[2].editor_session}')&&${M(entries[2])}.ready&&!${F}.document.querySelector('#ignore-next').disabled`),'approve advances');
+ await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${entries[2].editor_session}')&&${M(entries[2])}.ready&&!${F}.document.querySelector('#ignore').disabled`),'approve advances');
  assert.equal(writes.length,5);
- await click('ignore-next');
+ assert.equal(await inspect('window.departingApprovalEditor.updated||0'),await inspect('window.departingApprovalUpdates'),'Approve & Next does not refresh the departing Motion Studio');
+ assert.equal(await inspect('window.departingApprovalTimeline.loaded||0'),await inspect('window.departingApprovalLoads'),'Approve & Next does not reload the departing Timeline');
+ assert.deepEqual(requests.slice(beforeAdvanceRequests).filter(r=>r.action==='open').map(r=>r.clip),[entries[2].id],'Open the next clip once, without reopening the approved clip');
+ await click('ignore');
  await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${entries[0].editor_session}')&&${M(entries[0])}.ready&&!${F}.document.querySelector('#next').disabled`),'ignore advances');
  assert.equal(entries[2].status,'ignored');assert.equal(writes.length,5);
  // Remote browser lives inside Folder and joins existing clips before any network browsing.
@@ -998,6 +1109,8 @@ try{
  await until(()=>inspect(`!${F}.document.querySelector('#cv-approve').disabled`),'ready after draft refresh');
  assert.equal(downloads.length,2,'Review does not redownload generated clips');
  assert.equal(batchRunning,false,'Review does not enqueue already generated drafts');
+ assert.equal(await inspect(`${F}.document.querySelector('#cv-approve').previousElementSibling.id`),'mark-foley-label','The Foley checkbox follows the active approval bar');
+ await click('mark-foley');await until(()=>staged[0].note==='[Foley needed]'&&inspect(`!${F}.document.querySelector('#mark-foley').disabled`),'temporary clip Foley reminder saved');
  await click('prefetch');
  await until(()=>inspect(`${F}.document.querySelector('#prefetch-status').textContent==='Nearby clips ready'`),'Civitai successor preloaded');
  assert.equal(await inspect(`${F}.document.querySelector('#prefetch').closest('#cv-review-panel')!==null`),true,'Civitai review exposes the same preload preference');
@@ -1010,6 +1123,8 @@ try{
  assert.equal(requests.slice(departingRequests).some(r=>r.clip===staged[0].id&&r.action==='issues'),false,'Approval does not reload review checks for the departing clip');
  await click('prefetch');
  assert.equal(writes.length,6);assert.equal(writes[5].scripts.L0.actions[0].pos,88,'Approval flushes manual edits');assert.ok(staged[0].name.startsWith('Dance/'));assert.equal(staged[0].civitai_temporary,false);
+ assert.equal(staged[0].note,'[Foley needed]','Foley reminder survives temporary approval into its category');
+ assert.equal(await inspect(`${F}.document.querySelector('#mark-foley').checked`),false,'Next temporary clip has its own Foley reminder');
  await click('cv-reject');await until(()=>!entries.includes(staged[1]),'reject temporary');
  await until(()=>inspect(`${F}.document.querySelector('#cv-review-panel').hidden`),'review ends');
  assert.equal(entries.includes(staged[0]),true);assert.equal(entries.includes(entries[0]),true);assert.equal(downloads.length,2,'Review reuses downloaded videos');
@@ -1060,10 +1175,21 @@ try{
  assert.equal(await inspect(`${F}.document.querySelector('#approve').disabled&&${F}.document.querySelector('#approve-next').disabled`),true,'Destination is required');
  assert.match(await inspect(`${F}.document.querySelector('#approval-hint').textContent`),/temporary download.*destination category/i);
  assert.equal(await inspect(`[...${F}.document.querySelectorAll('#approval-categories option')].some(o=>o.value==='Reviewed/Dance')`),true,'Saved empty categories are suggested after browsing');
+ // Sorting saves labels separately from the original download destination.
+ localDrafts[0].category_paths=['Sorted/Dance'];await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Sorted/Dance','A sorted draft uses its assigned category even without a download hint');
+ assert.equal(await inspect(`${F}.document.querySelector('#approve').disabled`),false,'An assigned category makes the draft ready for approval');
+ assert.equal(await inspect(`[...${F}.document.querySelectorAll('#approval-categories option')].some(o=>o.value==='Sorted/Dance')`),true,'Assigned categories are available even before a physical folder exists');
+ localDrafts[0].category_hint='Old download choice';localDrafts[0].category_paths=['Sorted','Sorted/Music'];await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Sorted/Music','A changed assignment follows its specific subcategory instead of the stale download hint');
+ localDrafts[0].category_paths=['Sorted/Music','Sorted/Dance'];await inspect(`${F}.s3fReconnect()`);
+ assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'','Different assigned destinations require a choice instead of silently selecting one');
+ localDrafts[0].category_paths=['Sorted/Dance'];await inspect(`${F}.s3fReconnect()`);
  await inspect(`(()=>{const input=${F}.document.querySelector('#approval-category');input.focus();window.categoryOption=${F}.document.querySelector('#approval-categories option');input.value='Reviewed/Lo';input.dispatchEvent(new Event('input'));})()`);
  assert.equal(await inspect(`window.categoryOption===${F}.document.querySelector('#approval-categories option')`),true,'Typing must not rebuild the open category suggestions');
  const suggestedBefore=await inspect(`${F}.document.querySelector('#approval-categories').options.length`);
  entries[0].category_hint='New background category';
+ localDrafts[0].category_paths=['Sorted/Music'];
  await inspect(`${F}.s3fReconnect()`);
  assert.equal(await inspect(`${F}.document.querySelector('#approval-categories').options.length`),suggestedBefore,'Background refresh defers changed suggestions until the input loses focus');
  assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Reviewed/Lo','Polling preserves the typed destination');
@@ -1108,9 +1234,12 @@ try{
  await selectValue('clips',localDrafts[1].id);
  await until(()=>inspect(`window.s3fWorkspaceFrames().some(p=>p.key==='motion:${localDrafts[1].editor_session}')&&${M(localDrafts[1])}.ready&&!${F}.document.querySelector('#approve-next').disabled`),'next temporary review');
  assert.equal(await inspect(`${F}.document.querySelector('#approval-category').value`),'Dance','The next clip uses its own category, not the prior destination');
+ await inspect(`window.relocatedApprovalEditor=${M(localDrafts[1])};window.relocatedApprovalUpdates=window.relocatedApprovalEditor.updated||0;window.relocatedApprovalTimeline=${T(localDrafts[1])};window.relocatedApprovalLoads=window.relocatedApprovalTimeline.loaded||0;`);
  await click('approve-next');
  await until(()=>inspect(`${F}.s3fFolderIdentity().entry.id==='${localDrafts[0].id}'&&!${F}.document.querySelector('#approve').disabled`),'temporary approve and next uses local review order');
  assert.equal(localDrafts[1].name,'Dance/Neutral_civitai_708_original.mp4');assert.equal(writes.length,localWrites+2);
+ assert.equal(await inspect('window.relocatedApprovalEditor.updated||0'),await inspect('window.relocatedApprovalUpdates'),'A category move must not reload the approved clip before advancing');
+ assert.equal(await inspect('window.relocatedApprovalTimeline.loaded||0'),await inspect('window.relocatedApprovalLoads'),'A relocated Timeline is not reopened on the way out');
  assert.equal(await inspect(`${F}.document.querySelector('#local-panel').hidden`),false,'Approval does not redirect to a second reviewer');
  await inspect(`${F}.document.querySelector('#search').value='';${F}.document.querySelector('#search').dispatchEvent(new Event('input'))`);
  // Local Civitai copies can be recategorized without approval or losing edits.
@@ -1305,6 +1434,27 @@ try{
   await until(()=>automatic.intensity_mode==='auto'&&automatic.intensity===1,'Auto can be restored');
   await screenshot('auto-intensity','#current');
  }
+ // The category view owns its panel, and returning preserves the open clip.
+ const clipBeforeCategories=await inspect(`${F}.s3fFolderIdentity().entry.id`);
+ await click('categories-tab');
+ await until(()=>inspect(`${F}.document.querySelector('#cm-speech-counts')?.textContent.includes('saved')`),'Category manager tab');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true);
+ assert.equal(await inspect(`${F}.document.querySelector('#local-panel').hidden`),true);
+ await inspect(`${F}.document.querySelector('#cm-new').click();${F}.document.querySelector('#cm-path').value='Keep this draft';${F}.document.querySelector('#cm-path').dispatchEvent(new Event('input'))`);
+ await click('local-tab');
+ assert.equal(await inspect(`${F}.s3fFolderIdentity().entry.id`),clipBeforeCategories);
+ await click('categories-tab');
+ assert.equal(await inspect(`${F}.document.querySelector('#cm-path').value`),'Keep this draft');
+ await click('local-tab');
+ await click('series-tab');
+ await until(()=>inspect(`${F}.document.querySelector('#sb-counts')?.textContent.includes('Choose category order numbers')`),'Series builder tab');
+ assert.equal(await inspect(`${F}.document.querySelector('#clip-workbench').hidden`),true);
+ assert.equal(await inspect(`${F}.document.querySelector('#categories-panel').hidden`),true);
+ await click('categories-tab');
+ assert.equal(await inspect(`${F}.document.querySelector('#series-panel').hidden`),true);
+ assert.equal(await inspect(`${F}.document.querySelector('#cm-path').value`),'Keep this draft');
+ await click('series-tab');await click('local-tab');
+ assert.equal(await inspect(`${F}.s3fFolderIdentity().entry.id`),clipBeforeCategories);
  // H3 mode follows reading order, including pages without rendered clips.
  await host.evaluate("app.graph._nodes[0].type='S3F_H3ProjectTimeline'");
  const h3Clips=['page2/latest.mp4','page2/older.mp4'].map((name,i)=>addReviewClip(name,150+i));

@@ -44,7 +44,7 @@ export function editorContent(project) {
         content.timeline.sources = content.timeline.sources.map(source => {
             const region = source.data?.metadata?.processing_region;
             if (!region?.id) return source;
-            const input = `region:${region.id}:${source.data.config.target_anchor}`;
+            const input = `region:${region.id}:${source.data.config.target_anchor}${region.candidate_people?`:person${source.data.config.target_person}`:''}`;
             names.set(source.id, input);return {...source, input};
         });
         content.timeline.latest = Object.fromEntries(Object.entries(content.timeline.latest ||
@@ -62,19 +62,51 @@ export function withEditorView(project, local) {
     return {...project, preview: local.preview, timeline};
 }
 
+// Rebase independent source-track edits onto a completed detection. Curves,
+// calibration and locks form one unit; competing edits to that unit still stop.
+export function mergeEditorTracks(baseContent, local, remote) {
+    if (!baseContent || !sameVideoSource(local?.metadata?.source, remote?.metadata?.source)) return null;
+    const base=JSON.parse(baseContent), ours=JSON.parse(editorContent(local)), theirs=JSON.parse(editorContent(remote));
+    if (!base?.timeline || !ours.timeline || !theirs.timeline) return null;
+    const unchanged={...ours,timeline:{...ours.timeline,tracks:base.timeline.tracks}};
+    if (Object.hasOwn(base,'manual_edits')) unchanged.manual_edits=base.manual_edits;
+    else delete unchanged.manual_edits;
+    if (!equalJSON(unchanged,base)) return null;
+    const oldTracks=new Map(base.timeline.tracks.map(t=>[t.id,t])), newTracks=new Map(theirs.timeline.tracks.map(t=>[t.id,t]));
+    if (ours.timeline.tracks.length!==oldTracks.size || ours.timeline.tracks.some(t=>!oldTracks.has(t.id))) return null;
+    const changed=ours.timeline.tracks.filter(t=>!equalJSON(t,oldTracks.get(t.id)));
+    if (!changed.length) return null;
+    const sourceStable=id=>{
+        const before=base.timeline.sources.find(s=>s.id===id), after=theirs.timeline.sources.find(s=>s.id===id);
+        if (!before || !equalJSON(before,after)) return false;
+        if (before.geometry!=='base') return equalJSON(base.timeline.geometries?.[before.geometry],theirs.timeline.geometries?.[before.geometry]);
+        return ['times_ms','segments','points','pixels','valid','raw','processed','orientation_hints','anchor_indices']
+            .every(key=>equalJSON(base[key],theirs[key]));
+    };
+    for (const track of changed) {
+        const old=oldTracks.get(track.id), saved=newTracks.get(track.id);
+        if (!saved || !equalJSON(saved,old) && !equalJSON(saved,track) ||
+            !sourceStable(old.source) || !sourceStable(track.source)) return null;
+    }
+    const merged=withEditorView(remote,local), updates=new Map(changed.map(t=>[t.id,local.timeline.tracks.find(x=>x.id===t.id)]));
+    merged.timeline.tracks=merged.timeline.tracks.map(t=>updates.get(t.id)||t);
+    if (local.manual_edits) merged.manual_edits=true;
+    return merged;
+}
+
 export function editorSession({install, snapshot, status, recovery = () => {}, downloadDraft, validate = async () => null, waiting = () => {}}) {
     const params = new URLSearchParams(location.search), session = params.get('session');
     if (!session || document.getElementById('s3f-project')) return null;
     const endpoint = `../editors/${encodeURIComponent(session)}`;
     const prefetching = () => window.frameElement?.dataset.prefetch === 'true';
     let revision = 0, baseContent, unconfirmed, pending = false, timer, retryTimer, retryDelay = 1000, saving, recovering, refreshing, failure, output = params.get('project');
-    let unavailable = false;
+    let unavailable = false, refreshAgain = false;
     const responseTag = Symbol('saved snapshot ETag');
     let acceptedTag = null;
     const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(`s3f-editor-${session}`) : null;
     const editor = Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
     async function read(checkUnchanged = false) {
-        const response = await fetch(endpoint, {cache: 'no-store', signal: AbortSignal.timeout(30000),
+        const response = await fetch(endpoint, {cache: 'no-store', signal: AbortSignal.timeout(120000),
             ...(checkUnchanged && acceptedTag ? {headers: {'If-None-Match': acceptedTag}} : {})});
         if (response.status === 304 && checkUnchanged && acceptedTag) return undefined;
         if (!response.ok) throw Object.assign(new Error(await response.text()), {status: response.status});
@@ -111,7 +143,7 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
             const project = snapshot(), content = editorContent(project);
             const body = JSON.stringify({revision, project}), sentRevision = revision;
             let response;
-            try {response = await fetch(endpoint, {method: 'POST', headers: {'Content-Type': 'application/json'}, body, signal: AbortSignal.timeout(30000)});}
+            try {response = await fetch(endpoint, {method: 'POST', headers: {'Content-Type': 'application/json'}, body, signal: AbortSignal.timeout(120000)});}
             catch (error) {unconfirmed ??= {revision: sentRevision, content};throw error;}
             if (response.ok) {
                 try {revision = (await response.json()).revision;}
@@ -154,6 +186,12 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
                         pending = true;
                         continue;
                     }
+                    const merged=mergeEditorTracks(baseContent,current,state.project);
+                    if (merged) {
+                        revision=state.revision;output=state.output||output;baseContent=remoteContent;
+                        install(merged,true,output);pending=true;
+                        continue;
+                    }
                 }
             }
             if (response.status >= 500) unconfirmed ??= {revision: sentRevision, content};
@@ -178,20 +216,23 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
         } finally {saving = null;}
     }
     async function refresh(id = output) {
-        if (refreshing) return refreshing;
+        if (refreshing) {refreshAgain=true;return refreshing;}
         refreshing = (async () => {
-            await flush();
-            const state = await read(!unavailable);
-            // A 304 avoids transferring and parsing a large pose project again.
-            // Still check the Timeline owner: it can change independently.
-            const reason = await validate(state === undefined ? snapshot() : state?.project);
-            // Do not install over an edit made while the network read was in flight.
-            if (pending || saving || recovering || failure) return;
-            if (reason) {waitForProject(reason); return;}
-            if (state && (state.revision > revision || unavailable)) {
-                const sameMedia = accept(state, true, id);
-                status(sameMedia ? 'Latest run loaded · locked curves and composed sections preserved' : 'Source video changed · new project loaded');
-            } else if (state?.revision === revision) acceptedTag = state[responseTag] || null;
+            do {
+                refreshAgain=false;
+                await flush();
+                const state = await read(!unavailable);
+                // A 304 avoids transferring and parsing a large pose project again.
+                // Still check the Timeline owner: it can change independently.
+                const reason = await validate(state === undefined ? snapshot() : state?.project);
+                // Do not install over an edit made while the network read was in flight.
+                if (pending || saving || recovering || failure) return;
+                if (reason) {waitForProject(reason); return;}
+                if (state && (state.revision > revision || unavailable)) {
+                    const sameMedia = accept(state, true, id);
+                    status(sameMedia ? 'Latest run loaded · locked curves and composed sections preserved' : 'Source video changed · new project loaded');
+                } else if (state?.revision === revision) acceptedTag = state[responseTag] || null;
+            } while(refreshAgain);
         })();
         try {await refreshing;} finally {refreshing = null;}
     }
@@ -224,10 +265,12 @@ export function editorSession({install, snapshot, status, recovery = () => {}, d
         else if(!data?.type&&!pending&&!saving&&!recovering&&!failure)refresh().catch(error=>status(error.message));
     });
     window.addEventListener('focus',()=>{if(!prefetching())refresh().catch(error=>status(error.message));});
+    window.addEventListener('s3f-editor-visible',()=>{if(!prefetching())refresh().catch(error=>status(error.message));});
     window.addEventListener('online',()=>{if(!prefetching())refresh().catch(error=>status(error.message));});
     window.addEventListener('beforeunload', event => {if (pending || saving || recovering || failure) {event.preventDefault();event.returnValue = '';}});
     window.s3fFlush = flush;
     window.s3fEditorRevision = () => revision;
+    window.s3fSnapshotTag = () => acceptedTag;
     window.s3fUpdate = refresh;
     window.s3fReconnect = () => refresh();
     window.s3fHasUnsavedEdits = () => pending || !!saving || !!recovering || !!failure;

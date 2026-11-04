@@ -172,6 +172,27 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
             finally:release.set()
             response=await pending;self.assertEqual(await response.json(),{'revision':2})
 
+    async def test_editor_storage_failures_preserve_edits_and_return_retryable_status(self):
+        from frame_route_fixture.sam3d_funscript.editor import EditorStore
+        url='/sam3d_funscript/editors/'+'b'*32
+        with patch.object(EditorStore,'save',side_effect=PermissionError('Network rename denied')):
+            response=await self.client.post(url,json={'project':{},'revision':1})
+            self.assertEqual(response.status,503)
+            self.assertIn('edits are kept',await response.text())
+        with patch.object(EditorStore,'readable_path',side_effect=OSError('Snapshot needs recovery')):
+            response=await self.client.get(url)
+            self.assertEqual(response.status,503)
+            self.assertIn('Keep Motion Studio open',await response.text())
+
+    async def test_editor_get_recovers_completed_network_save_before_serving_snapshot(self):
+        from frame_route_fixture.sam3d_funscript.editor import EditorStore,blank_project
+        store=EditorStore(self.root/'sam3d_funscript');session='b'*32
+        state=store.save(session,blank_project({'source':{'path':'neutral.mp4'},'duration_ms':2000}),0)
+        path=store.path(session);path.replace(path.with_suffix('.tmp'))
+        response=await self.client.get('/sam3d_funscript/editors/'+session)
+        self.assertEqual(response.status,200)
+        self.assertEqual(await response.json(),state)
+
     async def test_dataset_upload_routes_and_asset(self):
         from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
         from frame_route_fixture.sam3d_funscript.dataset_upload import DatasetUpload
@@ -252,6 +273,41 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get('/sam3d_funscript/folders/' + listing['folder'] + '?refresh=1')
         self.assertEqual(response.status,200,await response.text())
         self.assertEqual(len((await response.json())['entries']),3)
+
+    async def test_temporary_approval_and_next_open_use_compact_routes(self):
+        from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
+        from frame_route_fixture.sam3d_funscript.video import fingerprint
+        library=self.root/'library';staging=library/'.s3f-civitai-review/123';staging.mkdir(parents=True)
+        video=staging/'Creator_civitai_123_original.mp4';video.write_bytes(self.video.read_bytes())
+        store=FolderStore(self.root/'sam3d_funscript');listing=store.prepare(str(library))
+        folder=listing['folder'];entry=listing['entries'][0];clip=entry['id']
+        state=store.read(folder);state['civitai']={clip:dict(id='123',name=entry['name'],source=fingerprint(video),temporary=True,state='local')};store.write(state)
+        store.open(folder,clip);editor=store.editors.read(entry['editor_session'])
+        with patch.object(FolderStore,'scan',side_effect=AssertionError('Approval must not scan the library')):
+            response=await self.client.post(f'/sam3d_funscript/folders/{folder}/civitai_approve',
+                json=dict(clip=clip,category='Final',revision=editor['revision'],compact=True))
+            self.assertEqual(response.status,200,await response.text());result=await response.json()
+            self.assertTrue(result['listing']['partial']);self.assertEqual(len(result['listing']['entries']),1)
+            self.assertEqual(result['listing']['entries'][0]['status'],'approved')
+            response=await self.client.post(f'/sam3d_funscript/folders/{folder}/open',json={'clip':clip})
+            self.assertEqual(response.status,200,await response.text())
+            self.assertEqual((await response.json())['name'],'Final/'+video.name)
+
+    async def test_folder_poll_returns_unchanged_without_scanning(self):
+        from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
+        store = FolderStore(self.root / 'sam3d_funscript')
+        listing = store.prepare(str(self.root), False)
+        url = '/sam3d_funscript/folders/' + listing['folder']
+        with patch('frame_route_fixture.sam3d_funscript.folder_store.time.monotonic', return_value=120):
+            first = await self.client.get(url)
+            self.assertEqual(first.status, 200)
+            token = (await first.json())['poll_token']
+            with patch.object(FolderStore, 'scan', side_effect=AssertionError('Idle polling must not scan')):
+                response = await self.client.get(url, params={'poll': token})
+                self.assertEqual(response.status, 304)
+                self.assertEqual(await response.read(), b'')
+            response = await self.client.get(url, params={'poll': token, 'refresh': '1'})
+            self.assertEqual(response.status, 200, await response.text())
 
     async def test_folder_compact_routes_do_not_scan_known_clips(self):
         from frame_route_fixture.sam3d_funscript.folder_store import FolderStore, ACTIVE
@@ -486,6 +542,76 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
         source=await response.text();self.assertIn('// ==UserScript==',source);self.assertNotIn('GM_download',source)
 
 
+    async def test_civitai_node_context_follows_workflow_not_registered_test_folders(self):
+        from frame_route_fixture.sam3d_funscript.folder_store import FolderStore
+        store=FolderStore(self.root/'sam3d_funscript');folder=store.prepare(str(self.root))['folder']
+        other=self.root/'unrelated-test';other.mkdir();unrelated=store.prepare(str(other))['folder']
+        url='/sam3d_funscript/civitai-node'
+        self.assertEqual(await (await self.client.get(url)).json(),dict(host_connected=False,nodes=[],preferred=None))
+        context=dict(client='c'*32,preferred='9',activate=True,nodes=[dict(node='9',folder=folder,path=str(self.root),recursive=True,title='My folder')])
+        with patch.object(FolderStore,'scan',side_effect=AssertionError('Do not scan the whole library for node discovery')):
+            self.assertEqual((await self.client.post(url,json=context)).status,200)
+            data=await (await self.client.get(url)).json()
+            self.assertEqual(data['preferred'],'9');self.assertTrue(data['nodes'][0]['ready'])
+            self.assertEqual(data['nodes'][0]['folder'],folder);self.assertNotIn(unrelated,str(data))
+            # A background tab's heartbeat must not replace the focused workflow.
+            background=dict(client='d'*32,preferred='10',activate=True,nodes=[dict(node='10',folder=unrelated,path=str(other),recursive=True)])
+            await self.client.post(url,json=background);await self.client.post(url,json=context)
+            background['activate']=False;await self.client.post(url,json=background)
+            self.assertEqual((await (await self.client.get(url)).json())['preferred'],'9')
+            background['client']='e'*32;await self.client.post(url,json=background)
+            self.assertEqual((await (await self.client.get(url)).json())['preferred'],'9','A new background tab does not take control')
+            # Changing a widget without Prepare cannot keep using the old folder.
+            context['nodes'][0]['path']=str(other);await self.client.post(url,json=context)
+            row=(await (await self.client.get(url)).json())['nodes'][0]
+            self.assertFalse(row['ready']);self.assertIsNone(row['folder']);self.assertIn('Prepare',row['error'])
+            context['nodes']=[];context['preferred']=None;await self.client.post(url,json=context)
+            self.assertEqual((await (await self.client.get(url)).json())['nodes'],[])
+            with patch('frame_route_fixture.routes.time',types.SimpleNamespace(monotonic=lambda:10**12)):
+                self.assertFalse((await (await self.client.get(url)).json())['host_connected'])
+        self.assertEqual((await self.client.post(url,json=dict(client='bad',nodes=[]))).status,400)
+
+    async def test_civitai_series_routes_save_without_downloading_and_recover_after_restart(self):
+        from sam3d_funscript.folder_store import FolderStore
+        store=FolderStore(self.root/'sam3d_funscript');folder=store.prepare(str(self.root))['folder']
+        base='/sam3d_funscript/civitai/'+folder
+        module=importlib.import_module('frame_route_fixture.sam3d_funscript.civitai_library')
+        with patch.object(module,'fetch_json') as fetch:
+            response=await self.client.post(base+'/series',json=dict(id='456',enabled=True,name='Example series',number=2))
+            self.assertEqual(response.status,200);self.assertEqual(await response.json(),dict(id='456',series=dict(name='Example series',number=2)))
+            store.path(folder).unlink()
+            catalogue=await (await self.client.get(base)).json()
+            self.assertEqual(catalogue['series'],{'456':dict(name='Example series',number=2)})
+            self.assertEqual(catalogue['items'],{});self.assertEqual(catalogue['queue']['items'],[])
+            response=await self.client.post(base+'/series',json=dict(id='456',enabled=True,name='Example series',number=False))
+            self.assertEqual(response.status,400)
+            response=await self.client.post(base+'/series',json=dict(id='456',enabled=False))
+            self.assertEqual(response.status,200);self.assertIsNone((await response.json())['series'])
+            fetch.assert_not_called()
+
+    async def test_civitai_series_insert_shifts_and_recovers_through_http(self):
+        from sam3d_funscript.folder_store import FolderStore
+        store=FolderStore(self.root/'sam3d_funscript');folder=store.prepare(str(self.root))['folder']
+        base='/sam3d_funscript/civitai/'+folder
+        module=importlib.import_module('frame_route_fixture.sam3d_funscript.civitai_library')
+        with patch.object(module,'fetch_json') as fetch:
+            for identifier,number in [('456',2),('457',3)]:
+                response=await self.client.post(base+'/series',json=dict(id=identifier,enabled=True,name='Example series',number=number))
+                self.assertEqual(response.status,200)
+            response=await self.client.post(base+'/series',json=dict(id='458',enabled=True,name='Example series',number=2))
+            self.assertEqual(response.status,200)
+            self.assertEqual(await response.json(),dict(id='458',series=dict(name='Example series',number=2),shifted={
+                '456':dict(name='Example series',number=3),'457':dict(name='Example series',number=4)}))
+            store.path(folder).unlink()
+            catalogue=await (await self.client.get(base)).json()
+            self.assertTrue(catalogue['series_insert'])
+            self.assertEqual(catalogue['series'],{'456':dict(name='Example series',number=3),
+                '457':dict(name='Example series',number=4),'458':dict(name='Example series',number=2)})
+            self.assertEqual(catalogue['items'],{});self.assertEqual(catalogue['queue']['items'],[])
+            response=await self.client.post(base+'/series',json=dict(id='458',enabled=True,name='Example series',number=2))
+            self.assertEqual(await response.json(),dict(id='458',series=dict(name='Example series',number=2)))
+            fetch.assert_not_called()
+
     async def test_civitai_queue_actions_persist_without_starting_downloads(self):
         from sam3d_funscript.folder_store import FolderStore
         store=FolderStore(self.root/'sam3d_funscript');folder=store.prepare(str(self.root))['folder']
@@ -510,6 +636,24 @@ class FrameRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await response.json())['items'],[])
             fetch.assert_not_called()
         self.assertEqual((await self.client.post(url,json={'action':'add','items':[{'id':'../bad'}]})).status,400)
+
+    async def test_civitai_queue_download_starts_background_pass_without_a_comfy_prompt(self):
+        from sam3d_funscript.folder_store import FolderStore
+        store=FolderStore(self.root/'sam3d_funscript');folder=store.prepare(str(self.root))['folder']
+        url='/sam3d_funscript/civitai/'+folder+'/queue'
+        response=await self.client.post(url,json={'action':'add','items':[{'id':'123'}]})
+        self.assertEqual(response.status,200)
+        module=importlib.import_module('frame_route_fixture.sam3d_funscript.folder_queue')
+        submitted=[]
+        sys.modules['server'].PromptServer.instance.prompt_queue=types.SimpleNamespace(put=submitted.append)
+        with patch.object(module.threading,'Thread') as worker:
+            response=await self.client.post(url,json={'action':'download'})
+            self.assertEqual(response.status,200);queued=await response.json()
+            self.assertEqual(queued['stage'],'queued');self.assertTrue(queued['download_only'])
+            worker.return_value.start.assert_called_once()
+            self.assertEqual((await self.client.post(url,json={'action':'download'})).status,409)
+            self.assertEqual((await self.client.post('/sam3d_funscript/folders/'+folder+'/queue_start',json={})).status,409)
+        self.assertEqual(submitted,[])
 
     async def test_civitai_local_and_temporary_thumbnails_are_lazy_cached_images(self):
         import shutil

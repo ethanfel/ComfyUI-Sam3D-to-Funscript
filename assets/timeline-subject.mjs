@@ -57,49 +57,100 @@ export function subjectEditor({$,context,update,attempt,draw,prepareOriginal}) {
     };
 }
 
+export function imageTargetSettings(region,result,info){
+    if(!Number.isFinite(result.at_ms)||result.at_ms<region.start_ms||result.at_ms>=region.end_ms||result.width!==info.width||result.height!==info.height)throw new Error('Target placement does not match this source region.');
+    if(!result.target)return null;
+    for(const mark of [result.target,result.reference].filter(Boolean))if(!Array.isArray(mark.point)||mark.point.length!==2||mark.point.some((v,i)=>!Number.isFinite(v)||v<0||v>=[info.width,info.height][i]))throw new Error('Target placement is outside the source image.');
+    const settings={...region.image_motion,seed_ms:result.at_ms,target:[...result.target.point]};
+    delete settings.reference;
+    if(result.reference)settings.reference=[...result.reference.point];
+    if(['rotation','scale'].includes(settings.signal)||settings.signal==='distance'&&!settings.reference)settings.signal='auto';
+    return settings;
+}
+
+export function trackingDefault(){try{return localStorage.getItem('s3f-tracking-default')==='cotracker'?'cotracker':'sam3d';}catch{return 'sam3d';}}
+export function imageMotionDefaults(at){return {backend:'cotracker',signal:'vertical',seed_ms:at,invert:false,gap_mode:'repeat',max_gap_ms:1500,auto_target:true,target_kind:'auto'};}
+export function imageMotionPatch(at){return {method:'image_motion',anchor:'image_motion',additional_anchors:[],person:0,rois:[[0,0,1,1]],settings:{},automatic:undefined,candidate_people:undefined,mask_anchor:undefined,isolate_subject:false,image_motion:imageMotionDefaults(at)};}
+
 // Direct image measurements share the original video clock and timeline region.
 export function imageMotionEditor({$,context,update,attempt,prepareOriginal,seek,draw}) {
-    let drag=null;
-    const settings=()=>context().region?.image_motion||{backend:'cotracker',signal:'vertical',seed_ms:context().at,invert:false,gap_mode:'repeat',max_gap_ms:1500};
+    let drag=null,lastRegion=null;
+    const singleSignals=new Map();
+    const settings=()=>context().region?.image_motion||imageMotionDefaults(context().at);
     const active=()=>{const c=context();return c.region?.method==='image_motion'&&c.editable&&!c.busy&&!c.region.locked?c:null;};
     const patch=values=>update({image_motion:{...settings(),...values}});
     $('trackingMethod').onchange=()=>attempt(()=>{
         const c=context();drag=null;$('imageMotionTool').value='review';
         if($('trackingMethod').value==='image_motion'){
-            prepareOriginal();update({method:'image_motion',anchor:'image_motion',additional_anchors:[],person:0,rois:[[0,0,1,1]],settings:{},automatic:undefined,candidate_people:undefined,mask_anchor:undefined,isolate_subject:false,image_motion:settings()});
-        }else update({method:'sam3d',anchor:'pelvis',image_motion:undefined});
+            prepareOriginal();update({...imageMotionPatch(c.at),image_motion:settings()});
+        }else update({method:'sam3d',anchor:'pelvis',image_motion:undefined,...(c.region?.automatic?{automatic:{...c.region.automatic,method:'sam3d',suggest:false}}:{})});
     });
+    $('trackingDefault').onclick=()=>attempt(()=>{
+        const method=$('trackingMethod').value==='sam3d'?'sam3d':'cotracker';
+        localStorage.setItem('s3f-tracking-default',method);localStorage.setItem('s3f-automatic-method',method);
+        $('automaticMethod').value=method;$('automaticMethod').dispatchEvent(new Event('change'));render();
+    });
+    $('imageMotionAutoEnabled').onchange=()=>attempt(()=>{const enabled=$('imageMotionAutoEnabled').checked;patch({auto_target:enabled});});
+    $('imageMotionAutoKind').onchange=()=>attempt(()=>{lastRegion=null;patch({target_kind:$('imageMotionAutoKind').value});});
     for(const [id,key] of [['imageMotionBackend','backend'],['imageMotionSignal','signal'],['imageMotionInvert','invert'],['imageMotionGap','gap_mode']])
-        $(id).onchange=()=>attempt(()=>patch({[key]:key==='invert'?$(id).checked:$(id).value}));
+        $(id).onchange=()=>attempt(()=>{if(key==='signal'&&$(id).value!=='distance')singleSignals.set(context().region.id,$(id).value);patch({[key]:key==='invert'?$(id).checked:$(id).value});});
     $('imageMotionMaxGap').onchange=()=>attempt(()=>patch({max_gap_ms:Number($('imageMotionMaxGap').value)}));
     $('imageMotionSmoothing').onchange=()=>attempt(()=>update({smoothing_ms:Number($('imageMotionSmoothing').value)}));
-    $('imageMotionTool').onchange=()=>{
-        drag=null;prepareOriginal();
+    function chooseTool(tool){
+        const c=context();if(!c.region||c.busy||c.region.locked)return;
+        if(tool.startsWith('reference')&&!settings().target){attempt(()=>{throw new Error('Place the target before its reference.');});return;}
+        const at=c.at>=c.region.start_ms&&c.at<c.region.end_ms?c.at:c.region.start_ms;
+        if(c.region.method!=='image_motion'){
+            if(tool==='review')return;
+            attempt(()=>update(imageMotionPatch(at)));if(context().region?.method!=='image_motion')return;
+        }
+        $('imageMotionTool').value=tool;drag=null;prepareOriginal();if(at!==c.at)seek(at);
         const s=settings();if($('imageMotionTool').value.startsWith('reference')&&s.target)seek(s.seed_ms);
-        draw();
-    };
+        render();draw();
+    }
+    $('imageMotionTool').onchange=()=>chooseTool($('imageMotionTool').value);
+    for(const button of $('imageMotionManual').querySelectorAll('[data-motion-tool]'))button.onclick=()=>chooseTool(button.dataset.motionTool);
     $('imageMotionGo').onclick=()=>seek(settings().seed_ms);
-    $('imageMotionClearReference').onclick=()=>attempt(()=>{const s={...settings()};delete s.reference;update({image_motion:s});});
+    $('imageMotionClearReference').onclick=()=>attempt(()=>{const s={...settings(),auto_target:false};delete s.reference;if(s.signal==='distance')s.signal=singleSignals.get(context().region.id)||'vertical';update({image_motion:s});});
     function render(){
         const c=context(),r=c.region,image=r?.method==='image_motion';
         $('trackingMethodRow').hidden=!r;
         $('imageMotionSettings').hidden=!image;
+        const automatic=!image&&r?.automatic?.method==='cotracker';
+        $('imageMotionManual').hidden=!(image||automatic);
         if(!r)return;
-        $('trackingMethod').value=image?'image_motion':'sam3d';
+        const disabled=c.busy||r.locked;
+        for(const el of $('imageMotionManual').querySelectorAll('input,button,select'))el.disabled=disabled;
+        for(const button of $('imageMotionManual').querySelectorAll('[data-motion-tool]'))button.setAttribute('aria-pressed',String($('imageMotionTool').value===button.dataset.motionTool));
+        const s=settings();
+        $('imageMotionTrack').disabled=disabled||r.enabled===false||(image&&!s.auto_target&&!s.target);
+        $('imageMotionReference').disabled=disabled||!s.target;
+        $('imageMotionGo').disabled=disabled||!s.target;
+        $('imageMotionClearReference').disabled=disabled||!s.reference;
+        $('imageMotionSignal').disabled=disabled||!image;$('imageMotionInvert').disabled=disabled||!image;
+        if(automatic){$('imageMotionSignal').value='vertical';$('imageMotionInvert').checked=false;$('imageMotionStatus').textContent='Mark a target to correct this scene manually, or Track region to use automatic placement.';}
+
+        $('trackingMethod').querySelector('[value=auto_cotracker]').hidden=!automatic;
+        $('trackingMethod').value=automatic?'auto_cotracker':image?'image_motion':'sam3d';
         $('trackingMethod').disabled=c.busy||r.locked;
+        const isDefault=trackingDefault()===(image||automatic?'cotracker':'sam3d');
+        $('trackingDefault').textContent=isDefault?'Default ✓':'Use by default';$('trackingDefault').setAttribute('aria-pressed',String(isDefault));$('trackingDefault').disabled=c.busy||isDefault;
         if(!image)return;
-        const s=settings();$('imageMotionBackend').value=s.backend;$('imageMotionSignal').value=s.signal;
+        if(lastRegion!==r.id){$('imageMotionAutoStatus').textContent='Process all finds targets automatically when enabled. Preview keeps the current frame.';lastRegion=r.id;}
+        $('imageMotionBackend').value=s.backend;$('imageMotionSignal').value=s.signal;
         $('imageMotionInvert').checked=!!s.invert;$('imageMotionSmoothing').value=r.smoothing_ms;
         $('imageMotionGap').value=s.gap_mode||'hold';$('imageMotionMaxGap').value=s.max_gap_ms??1500;
+        $('imageMotionAutoEnabled').checked=!!s.auto_target;$('imageMotionAutoKind').value=s.target_kind||'auto';
         for(const el of $('imageMotionSettings').querySelectorAll('input,button,select'))el.disabled=c.busy||r.locked;
+        $('imageMotionAuto').disabled=c.busy||r.locked||r.enabled===false||c.at<r.start_ms||c.at>=r.end_ms;
         $('imageMotionMaxGap').disabled=c.busy||r.locked||$('imageMotionGap').value==='hold';
-        $('imageMotionGo').disabled=!s.target;
+        $('imageMotionGo').disabled=c.busy||r.locked||!s.target;
         $('imageMotionClearReference').disabled=c.busy||r.locked||!s.reference;
         const atSeed=Math.abs(c.at-s.seed_ms)<.01;
-        $('imageMotionStatus').textContent=!s.target?'Pause on a clear frame, then mark a target point or draw a region.':
-            `Reference at ${(s.seed_ms/1000).toFixed(3)} s · ${s.reference?'relative to reference':'camera movement included'}${atSeed?'':' · Go to reference to see or edit marks'}`;
+        $('imageMotionStatus').textContent=!s.target?'Place a target, optionally add a reference, then Track region.':
+            `Marks at ${(s.seed_ms/1000).toFixed(3)} s · ${s.reference?'target + reference':"target only · add a reference or choose direction"}${atSeed?'':' · Go to marks to edit'}`;
     }
-    return {render,cancel(){drag=null;$('imageMotionTool').value='review';},
+    return {render,cancel(){drag=null;$('imageMotionTool').value='review';for(const button of $('imageMotionManual').querySelectorAll('[data-motion-tool]'))button.setAttribute('aria-pressed','false');},
         down(p){
             const c=active(),tool=$('imageMotionTool').value;if(!c||!p||tool==='review')return false;
             if(c.at<c.region.start_ms||c.at>=c.region.end_ms){attempt(()=>{throw new Error('Choose a frame inside this region.');});return true;}
@@ -113,11 +164,16 @@ export function imageMotionEditor({$,context,update,attempt,prepareOriginal,seek
                 const isPoint=d.tool.endsWith('point'),key=d.tool.startsWith('reference')?'reference':'target';
                 const box=isPoint?d.start:[Math.min(d.start[0],d.end[0]),Math.min(d.start[1],d.end[1]),Math.abs(d.start[0]-d.end[0]),Math.abs(d.start[1]-d.end[1])];
                 if(!isPoint&&Math.min(box[2],box[3])<8)throw new Error('Draw a region at least 8 pixels wide and high.');
-                const s={...settings(),[key]:box};
+                const s={...settings(),[key]:box,auto_target:false};
                 if(key==='target'){if(Math.abs(s.seed_ms-d.at)>.01)delete s.reference;s.seed_ms=d.at;}
+                if(s.reference){if(s.signal!=='distance')singleSignals.set(c.region.id,s.signal);s.signal='distance';}
+                else if(s.signal==='distance')s.signal=singleSignals.get(c.region.id)||'vertical';
+                if(isPoint&&['rotation','scale'].includes(s.signal))s.signal='auto';
                 update({image_motion:s});
+                $('imageMotionTool').value=key==='target'&&!s.reference?'reference_point':d.tool;
+                render();
             });
-            $('imageMotionTool').value='review';draw();return true;
+            draw();return true;
         },
         overlay(ctx,map){
             const c=context();if(c.region?.method!=='image_motion'||c.stabilized||!map)return;

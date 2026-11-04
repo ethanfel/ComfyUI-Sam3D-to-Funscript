@@ -112,7 +112,8 @@ class VariantsTests(unittest.TestCase):
         for size in (.3,.5,1,2,4,8,16):
             self.assertEqual(settings({'video_megapixels':size})['video_megapixels'],size)
         self.assertEqual(foley_settings({})['megapixels'],.3)
-        with self.assertRaises(ValueError):foley_settings({'megapixels':2})
+        self.assertEqual(foley_settings({'megapixels':2})['megapixels'],2)
+        self.assertEqual(settings({'megapixels':2})['video_megapixels'],.5)
         for bad in (None,True,0,float('inf'),float('nan'),17):
             with self.assertRaises(ValueError):settings({'video_megapixels':bad})
         for bad in (None,True,0,48,128.5):

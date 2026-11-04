@@ -19,7 +19,7 @@ from .civitai_metadata import CivitaiMetadata, PUBLIC_FIELDS as CIVITAI_FIELDS, 
 SCHEMA = 's3f-public-funscripts/1'
 ID_PATTERN = re.compile(r'(?:^|_)civitai_([1-9]\d*)(?:_|\.)', re.I)
 PUBLIC_PATH = re.compile(r'(?:README\.md|LICENSE|data/(?:catalog|videos)\.jsonl|index/[a-f0-9]{2}/[a-f0-9]{64}\.json|scripts/[a-f0-9]{2}/[a-f0-9]{64}/[a-f0-9]{64}(?:\.(?:surge|sway|twist|roll|pitch))?\.funscript|audio/[a-f0-9]{2}/[a-f0-9]{64}/[a-f0-9]{64}\.flac)')
-VIDEO_FIELDS = ('tags', 'tag_sources', 'audio_sync', 'foley', 'foley_selected_at', 'foley_variants', 'original_category_paths', 'categories', 'category_paths', *CIVITAI_FIELDS)
+VIDEO_FIELDS = ('tags', 'tag_sources', 'audio_sync', 'foley', 'foley_selected_at', 'foley_variants', 'original_category_paths', 'label_category_paths', 'labels_updated_at', 'categories', 'category_paths', *CIVITAI_FIELDS)
 
 
 def encoded_video_id(identifier):
@@ -336,8 +336,10 @@ Civitai video at the same timestamps; fall back to the original if unavailable.
 It does not modify `audio_sync`, script approval, identity or timing.
 `foley_variants` lists separately classified takes with audio descriptors, IDs,
 `category_paths` and `categories_updated_at`. They share the same video and scripts.
-`original_category_paths` keeps the physical classification; `category_paths`
-includes all classifications. Players can select a matching Foley by category,
+`original_category_paths` keeps physical folders and default-soundtrack labels;
+`label_category_paths` identifies Category manager labels, with `labels_updated_at`
+so removed labels stay removed on updates. `category_paths` includes all
+classifications. Players can select a matching Foley by category,
 while `foley` remains the independent default. Empty variant category lists mark
 removed assignments and contain no audio path. Unclassified, unselected takes
 and short instructions stay local.
@@ -358,7 +360,11 @@ def merge_video_metadata(left, right):
         old = variants.get(variant['id'])
         if old is None or variant.get('categories_updated_at', 0) >= old.get('categories_updated_at', 0):
             variants[variant['id']] = variant
-    original_paths = set(left.get('original_category_paths', left.get('category_paths', []))) | set(right.get('original_category_paths', right.get('category_paths', [])))
+    labels = max((left,right), key=lambda value:value.get('labels_updated_at',0))
+    label_paths = set(labels.get('label_category_paths', []))
+    original_paths = label_paths.copy()
+    for value in (left,right):
+        original_paths |= set(value.get('original_category_paths', value.get('category_paths', []))) - set(value.get('label_category_paths', []))
     paths = original_paths | {p for take in variants.values() for p in take['category_paths']}
     categories = {PurePosixPath(path).name for path in paths}
     for value in (left, right):
@@ -368,7 +374,8 @@ def merge_video_metadata(left, right):
     return dict(tags=sorted(set(left.get('tags', [])) | set(right.get('tags', []))), tag_sources=sources,
                 audio_sync=left.get('audio_sync', False) or right.get('audio_sync', False),
                 foley=sound.get('foley'), foley_selected_at=selected_at(sound), foley_variants=list(variants.values()),
-                original_category_paths=sorted(original_paths), categories=sorted(categories), category_paths=sorted(paths),
+                original_category_paths=sorted(original_paths), label_category_paths=sorted(label_paths), labels_updated_at=labels.get('labels_updated_at',0),
+                categories=sorted(categories), category_paths=sorted(paths),
                 **merge_fields(left,right))
 
 
@@ -424,6 +431,7 @@ def validate_category(category):
 
 
 def build_dataset(store_root, destination, *, folders=None, approved_only=False, min_quality=0, use_folder_approval=True, category=None):
+    from .dataset_privacy import protected_categories, private_category, private_metadata, SIDECAR
     store = FolderStore(store_root)
     destination = Path(destination)
     if destination.exists():
@@ -436,13 +444,24 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
     if not folder_ids:
         raise ValueError('No registered Folder workspaces found in this store.')
     indexes, files, skipped = {}, {}, []
+    protected_names, protected_keys = set(), set()
     civitai_metadata=CivitaiMetadata(store_root).read()
     for folder in dict.fromkeys(folder_ids):
         state = store.read(folder)
+        privacy = protected_categories(store_root, folder) if category is None else []
+        protected_names.update(privacy)
         if category is not None:
             state = {**state, 'recursive': True}
         for entry in candidates(state):
-            original_in_scope = category is None or (entry.get('category_path') or '').split('/')[0] == category
+            decision = state.get('decisions', {}).get(entry['clip'], {})
+            sound = state.get('foley', {}).get('clips', {}).get(entry['clip'], {})
+            if privacy and (private_category(entry.get('category_path'), privacy) or
+                            private_metadata(decision, privacy) or private_metadata(sound, privacy)):
+                if entry.get('identifier'): protected_keys.add(encoded_video_id(entry['identifier']))
+                skipped.append(dict(folder=folder, name=entry['name'], reason='encrypted category'))
+                continue
+            label_paths = [p for p in decision.get('category_paths', []) if category is None or p.split('/')[0] == category]
+            original_in_scope = category is None or (entry.get('category_path') or '').split('/')[0] == category or bool(label_paths)
             sound = state.get('foley', {}).get('clips', {}).get(entry['clip'], {})
             stamp = {k: entry['source'][k] for k in ('size', 'mtime_ns')}
             if not original_in_scope and not any(t.get('source') == stamp and any(p.split('/')[0] == category for p in t.get('category_paths', [])) for t in sound.get('takes', [])):
@@ -458,9 +477,10 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
             try:
                 key = encoded_video_id(entry['identifier'])
                 decision = state.get('decisions', {}).get(entry['clip'], {})
-                original_paths = [entry['category_path']] if entry.get('category_path') and original_in_scope else []
+                original_paths = sorted(set(label_paths) | ({entry['category_path']} if entry.get('category_path') and (category is None or entry['category_path'].split('/')[0]==category) else set()))
                 metadata = dict(**tag_fields(decision), audio_sync=decision.get('audio_sync') is True,
-                                original_category_paths=original_paths, category_paths=original_paths)
+                                original_category_paths=original_paths, category_paths=original_paths,
+                                label_category_paths=label_paths, labels_updated_at=decision.get('categories_updated_at',0))
                 metadata.update(public_fields(civitai_metadata.get(str(entry['identifier']))))
                 metadata['foley_selected_at'] = state.get('foley', {}).get('clips', {}).get(entry['clip'], {}).get('selected_at', 0)
                 from .foley import export_audio, export_classifications
@@ -511,7 +531,12 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
             index['variants'][variant['variant_id']]['intensity'] = intensity
             index['variants'][variant['variant_id']]['intensity_mode'] = intensity_mode
             files.update(contents)
-    if not indexes:
+    # A private assignment wins even when the same video also occurs in another workspace.
+    for key in protected_keys: indexes.pop(key, None)
+    for name in list(files):
+        parts = name.split('/')
+        if parts[0] in ('scripts', 'audio') and len(parts) > 2 and parts[2] in protected_keys: files.pop(name)
+    if not indexes and not protected_names:
         return dict(videos=0, variants=0, scripts=0, skipped=skipped, skip_counts=dict(Counter(s['reason'] for s in skipped)))
     for index in indexes.values():
         index['variants'] = list(index['variants'].values())
@@ -528,6 +553,9 @@ def build_dataset(store_root, destination, *, folders=None, approved_only=False,
         target = destination / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
+    if protected_names:
+        # Local only: never put protected category names or clip IDs in the public manifest.
+        (destination / SIDECAR).write_bytes(json_bytes(dict(categories=sorted(protected_names), video_keys=sorted(protected_keys))))
     (destination / 'manifest.json').write_bytes(json_bytes(manifest))
     return {key: manifest[key] for key in ('videos', 'videos_with_scripts', 'metadata_only_videos', 'variants', 'scripts')} | dict(
         skipped=skipped, skip_counts=dict(Counter(s['reason'] for s in skipped)))
@@ -565,6 +593,8 @@ def preserve_published_videos(directory, previous, read_previous, destination):
     root = Path(directory)
     manifest = validate_snapshot(root)
     previous_files = managed_files(previous)
+    from .dataset_privacy import read_export_policy, private_metadata
+    privacy = read_export_policy(root)
 
     def old_file(name):
         checksum = previous_files.get(name)
@@ -583,6 +613,12 @@ def preserve_published_videos(directory, previous, read_previous, destination):
                       if 'data/videos.jsonl' in manifest['files'] else catalog)
     previous_videos = ([json.loads(line) for line in old_file('data/videos.jsonl').splitlines()]
                        if 'data/videos.jsonl' in previous_files else old_catalog)
+    excluded = set(privacy['video_keys']) | {r['video_key'] for r in old_catalog + previous_videos if private_metadata(r, privacy['categories'])}
+    if current_keys & excluded or any(r['video_key'] in excluded for r in current_videos):
+        raise ValueError('Public snapshot contains a protected clip. Rebuild the snapshot with current privacy settings.')
+    old_catalog = [r for r in old_catalog if r['video_key'] not in excluded]
+    previous_videos = [r for r in previous_videos if r['video_key'] not in excluded]
+    retained_keys -= excluded
     missing_videos = {row['video_key'] for row in previous_videos} - {row['video_key'] for row in current_videos}
     contents = {name: (root / name).read_bytes() for name in manifest['files']}
     indexes = {row['video_key']: json.loads(contents[f'index/{row["video_key"][:2]}/{row["video_key"]}.json']) for row in current_videos}

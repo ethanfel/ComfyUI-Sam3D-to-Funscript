@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 
+from .source_identity import source_mtime_ns
 from .folder_store import FolderStore, LOCK
 from .processing_store import PlanConflict
 from .reference import atomic_json
@@ -23,7 +24,7 @@ DEFAULTS = dict(base_url='http://192.168.1.12:8000/v1', llm_model='qwen3.8-27b-t
     megapixels=.3, preview_megapixels=.3, steps=20, seed=1, model='minimax_h3_fl2va_pruned_int8_convrot.safetensors',
     clip='qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', video_vae='minimax_h3_video_vae_fp16.safetensors',
     audio_vae='minimax_h3_audio_vae_fp32.safetensors', lora='', lora_strength=1.0, segment_seconds=0.0,
-    speech_model='small', speech_language='', speech_detection='detailed', kitchen_attention=False, voice_reference='random', voice_id='',
+    speech_model='small', speech_language='', speech_detection='detailed', speech_device='cuda', speech_batch_size=4, kitchen_attention=False, voice_reference='random', voice_id='',
     community_examples=True, civitai_examples=True, lora_manager_url='http://127.0.0.1:8189')
 INSTRUCTION = 'Natural Foley matching the visible actions and setting. No music, speech or added off-screen events.'
 MODES = {
@@ -82,7 +83,7 @@ def prompt_context(mode, speech, plan=None):
 
 def source_stamp(path):
     stat = Path(path).stat()
-    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    return dict(size=stat.st_size, mtime_ns=source_mtime_ns(stat))
 
 
 def checksum(path):
@@ -115,6 +116,8 @@ def settings(value):
     if type(result['civitai_examples']) is not bool: raise ValueError('Civitai prompt examples must be on or off.')
     result['lora_manager_url']=manager_url(result['lora_manager_url'])
     if result['speech_model'] not in MODELS: raise ValueError('Choose an original speech model.')
+    if result['speech_device'] not in ('cuda','cpu'): raise ValueError('Choose GPU or CPU for speech extraction.')
+    if type(result['speech_batch_size']) is not int or not 1<=result['speech_batch_size']<=32: raise ValueError('Choose a speech GPU batch size from 1 to 32.')
     if result['speech_detection'] not in ('standard','detailed'): raise ValueError('Choose standard or detailed speech detection.')
     if not isinstance(result['speech_language'], str) or not re.fullmatch(r'[a-z]{2,3}|', result['speech_language']):
         raise ValueError('Use a speech language code such as en, fr or ja, or leave empty for auto detection.')
@@ -207,7 +210,12 @@ class FoleyStore:
             selected = next((take for take in record.get('takes', []) if take['id'] == record.get('selected') and take['compatible']), None)
             mode = record.get('mode', 'foley'); speech = record.get('speech', '')
             context = record.get('prompt_context', prompt_context('foley', ''))
-            plan=dialogue(record.get('dialogue')); timing=record.get('speech_timing')
+            from .speech_store import SpeechStore
+            speech_store=SpeechStore(self.folders.root)
+            plan=dialogue(record.get('dialogue')); timing=speech_store.latest(folder,clip,stamp)
+            if timing is None:
+                timing=record.get('speech_timing')
+                if timing and timing.get('source')==stamp:speech_store.put(folder,clip,timing,replace=False)
             prompt = record.get('prompt', '')
             if prompt.lstrip().startswith('Use <Audio 1> as the voice identity and timbre reference for speaker (S1).'):
                 prompt = with_voice_reference(prompt, mode, {**DEFAULTS, **state.get('foley', {}).get('settings', {})})
@@ -268,7 +276,8 @@ class FoleyStore:
             if old.get('state') in ACTIVE: raise PlanConflict('This clip already has a queued Foley request.')
             options = settings(data.get('settings', {}))
             mode = record.get('mode', 'foley'); speech = record.get('speech', '')
-            plan=dialogue(record.get('dialogue')); timing=record.get('speech_timing')
+            from .speech_store import SpeechStore
+            plan=dialogue(record.get('dialogue')); timing=SpeechStore(self.folders.root).latest(folder,clip,source_stamp(path)) or record.get('speech_timing')
             profile=None;instruction=record.get('instruction',MODES[mode]['instruction'])
             if kind=='auto':
                 profiles=self.profiles()
@@ -435,8 +444,9 @@ class FoleyStore:
             directory = self.directory(folder, clip); directory.mkdir(parents=True, exist_ok=True)
             automatic=job['kind']=='auto'
             if job['kind'] == 'transcribe' or automatic and job['auto_stage']=='transcribe':
-                from .foley_speech import transcribe, automatic_dialogue
-                timing=(transcriber or transcribe)(source,directory/'cache',job,check,progress)
+                from .foley_speech import automatic_dialogue
+                from .speech_store import SpeechStore
+                timing=SpeechStore(self.folders.root).extract(folder,clip,source,job,check,progress,transcriber=transcriber)
                 if automatic:
                     plan=automatic_dialogue(job,timing)
                     if plan['enabled']:validate_plan(plan,timing,job['source'])

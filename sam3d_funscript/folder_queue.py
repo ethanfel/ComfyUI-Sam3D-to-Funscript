@@ -1,5 +1,6 @@
-"""Persistent clip selection; downloads and inference run in ComfyUI's executor."""
+"""Persistent clip selection with separate download and inference passes."""
 import copy
+from pathlib import Path
 import re
 import threading
 import time
@@ -115,6 +116,46 @@ class FolderQueue:
                 # up between this decision and the worker's next iteration.
                 if action == 'set_aside':
                     queue['items'] = [item for item in items if item['id'] not in saved or item['state'] in IN_FLIGHT]
+            elif action == 'method':
+                method = body.get('method')
+                if method not in ('sam3d', 'cotracker'):
+                    raise ValueError('Choose SAM3D or CoTracker processing.')
+                queue['automatic_method'] = method
+            elif action == 'include_drafts':
+                recheck=body.get('recheck',False)
+                if type(recheck) is not bool:raise ValueError('Recheck completed drafts must be a boolean.')
+                if queue['stage'] in ('queued', 'running') or folder in BATCH_RUNNING:
+                    raise PlanConflict('Pause the queue before including existing drafts.')
+                if queue.get('automatic_method', 'sam3d') != 'cotracker':
+                    raise ValueError('Choose CoTracker mode to add candidates to existing drafts.')
+                library = CivitaiLibrary(self.folders.root).catalogue(folder)
+                state, queue = self._state(folder)
+                added = 0
+                for identifier, copies in library['items'].items():
+                    if identifier in library['ignored'] or identifier in state.get('civitai_set_aside', {}):continue
+                    item = next((i for i in queue['items'] if i['id'] == identifier), None)
+                    if item and (item['state'] not in ({'ready','waiting',*RETRYABLE} if recheck else {'ready','waiting'})
+                            or item.get('task') == 'add_cotracker' and not recheck):continue
+                    candidates = [e for e in copies if not item or not item.get('clip') or e['id'] == item['clip']]
+                    for entry in candidates:
+                        decision = state['decisions'].get(entry['id'], {})
+                        if decision.get('status') in ('approved', 'ignored'):continue
+                        if entry['status'] != 'pending' or entry['existing'] or not entry['draft']:continue
+                        plan = self.folders.plans.read(entry['timeline'])
+                        if not plan or plan.get('editor_only') or not plan.get('project_path'):continue
+                        if not recheck and decision.get('cotracker_pass_source') == plan['info']['source_id']:continue
+                        if not any(r.get('automatic', {}).get('suggest', True) and r.get('automatic') and
+                                   r['enabled'] and not r['locked'] for r in plan['plan']['tracking']):continue
+                        if item is None:
+                            item = dict(key=uuid.uuid4().hex, id=identifier, added_at=time.time(),
+                                category=entry['category'], site='civitai.red')
+                            queue['items'].append(item)
+                        item.update(clip=entry['id'], name=entry['name'], state='waiting', task='add_cotracker',
+                            error=None, note='Recheck tracking and compare recovery candidates.' if recheck else 'Add CoTracker candidates · compare with existing draft.')
+                        added += 1
+                        break
+                queue['drafts_added'] = added
+                if added and queue['stage'] == 'complete':queue['stage'] = 'idle'
             elif action == 'pause':
                 queue['pause'] = True
                 if queue['stage'] != 'running':queue['stage'] = 'paused'
@@ -137,17 +178,33 @@ class FolderQueue:
             self.folders.write(state)
             return copy.deepcopy(queue)
 
-    def start(self, folder):
+    def start(self, folder, *, download_only=False):
+        if type(download_only) is not bool:raise ValueError('Invalid queue download mode.')
         with LOCK:
             state, queue = self._state(folder)
             if folder in BATCH_RUNNING or queue['stage'] in ('queued', 'running'):
                 raise PlanConflict('This folder already has a queued or running job.')
             if not any(item['state'] == 'waiting' for item in queue['items']):
                 raise ValueError('Add clips or retry a failed clip before starting.')
-            queue.update(stage='queued', runtime=RUNTIME, ticket=uuid.uuid4().hex, pause=False, error=None)
+            queue.update(stage='queued', runtime=RUNTIME, ticket=uuid.uuid4().hex, pause=False, error=None, download_only=download_only)
             state['batch']=self.report(queue)
             self.folders.write(state)
             return copy.deepcopy(queue)
+
+    def start_downloads(self, folder):
+        queue = self.start(folder, download_only=True)
+        def work():
+            try:self.run(folder, queue['ticket'], None)
+            except Exception as error:
+                with LOCK:
+                    state, current = self._state(folder)
+                    if current.get('ticket') == queue['ticket']:
+                        current.update(stage='interrupted', error=str(error))
+                        self.folders.write(state)
+        try:threading.Thread(target=work, daemon=True, name='s3f-queue-downloads').start()
+        except Exception as error:
+            self.failed_start(folder, queue['ticket'], str(error));raise
+        return queue
 
     def failed_start(self, folder, ticket, message):
         with LOCK:
@@ -166,8 +223,9 @@ class FolderQueue:
             if queue.get('ticket') != ticket:raise PlanConflict('This queue run was replaced. Refresh its status.')
             if queue['stage'] != 'queued':return self.report(queue)
             if folder in BATCH_RUNNING:raise PlanConflict('This folder is already processing.')
+            download_only = queue.get('download_only', False)
             BATCH_RUNNING.add(folder);queue['stage'] = 'running';self.folders.write(state)
-        current = None
+        current = None; downloaded = set()
 
         def update(**values):
             with LOCK:
@@ -182,38 +240,55 @@ class FolderQueue:
                 interrupt()
                 with LOCK:
                     state, queue = self._state(folder)
-                    current = next((item for item in queue['items'] if item['state'] == 'waiting'), None)
+                    current = None
+                    for item in queue['items']:
+                        if item['state'] != 'waiting' or item['key'] in downloaded:continue
+                        if download_only and item.get('clip') and (Path(state['root'])/item['name']).is_file():
+                            downloaded.add(item['key']);continue
+                        current = item;break
                     if queue.get('pause') or current is None:
-                        queue['stage'] = 'paused' if queue.get('pause') else 'complete'
+                        queue['stage'] = 'paused' if queue.get('pause') or download_only else 'complete'
                         self.folders.write(state);break
                     current = copy.deepcopy(current)
-                    update(state='downloading' if not current['clip'] else 'processing')
+                    update(state='downloading' if download_only or not current['clip'] else 'processing')
                 entry = None
                 try:
                     if current['id'] in library.settings(folder)['ignored']:
                         update(state='skipped',note='Clip is ignored.');continue
-                    if current['clip']:
+                    if current['clip'] and not download_only:
                         entry, _ = self.folders.entry(folder, current['clip'])
                     else:
                         entry = library.download(folder, current['id'], current['category'], current['site'])['entry']
                     update(clip=entry['id'], name=entry['name'])
                     interrupt()
+                    if download_only:
+                        with LOCK:
+                            state, _ = self._state(folder)
+                            skipped = current['id'] in state.get('civitai_set_aside', {}) or state['decisions'].get(entry['id'], {}).get('status') == 'ignored'
+                            update(state='skipped' if skipped else 'waiting', error=None, note='Set aside or ignored during download.' if skipped else 'Downloaded · waiting for processing.')
+                        downloaded.add(current['key']);continue
                     with LOCK:
                         entry, _ = self.folders.entry(folder, entry['id'])
+                        decision = self.folders.read(folder)['decisions'].get(entry['id'], {})
                         plan = self.folders.plans.read(entry['timeline']) if entry['draft'] else None
-                        if entry['status'] == 'ignored':
+                        if entry['status'] == 'ignored' or decision.get('status') == 'ignored':
                             update(state='skipped', note='Clip is ignored.');continue
-                        if entry['existing'] or entry['batch_result'] == 'ready' or plan and plan.get('project_path') and not plan.get('editor_only'):
+                        adding = current.get('task') == 'add_cotracker'
+                        if entry['status'] == 'approved' or decision.get('status') == 'approved' or entry['existing']:
+                            update(state='approved' if entry['status'] == 'approved' or decision.get('status') == 'approved' else 'ready', note='Existing funscript kept.');continue
+                        if not adding and (entry['batch_result'] == 'ready' or plan and plan.get('project_path') and not plan.get('editor_only')):
                             update(state='ready', note='Existing funscript or draft kept.');continue
+                        if adding and (not plan or plan.get('editor_only') or not plan.get('project_path')):
+                            raise PlanConflict('The draft is no longer available. Remove it and queue the clip again.')
                         if any(key[0] == folder and lease[0] == entry['id'] and lease[1] > time.monotonic() for key, lease in REVIEW_LEASES.items()):
                             update(state='deferred', error='Open for review. Close this clip, then retry it.');continue
                         ACTIVE[entry['timeline']] = ACTIVE[entry['editor_session']] = threading.get_ident()
                     update(state='processing')
-                    process(entry)
+                    process({**entry, '_queue_task': 'add_cotracker'} if adding else entry)
                 except BaseException as error:
                     if isinstance(error, interrupt_errors) or not isinstance(error, Exception):raise
                     update(state='error', error=str(error))
-                    if entry:
+                    if entry and not download_only and current.get('task') != 'add_cotracker':
                         with LOCK:
                             state = self.folders.read(folder)
                             state['decisions'].setdefault(entry['id'], {}).update(batch_result='error', error=str(error))
@@ -222,8 +297,10 @@ class FolderQueue:
                     with LOCK:
                         state = self.folders.read(folder)
                         state['decisions'].setdefault(entry['id'], {}).update(batch_result='ready', error=None)
+                        if adding:
+                            state['decisions'][entry['id']]['cotracker_pass_source'] = plan['info']['source_id']
                         self.folders.write(state)
-                    update(state='ready', error=None, note='Draft funscript ready for review.')
+                    update(state='ready', error=None, task=None, note='CoTracker comparison ready · original candidates kept.' if adding else 'Draft funscript ready for review.')
                 finally:
                     if entry:
                         with LOCK:
@@ -245,7 +322,7 @@ class FolderQueue:
     @staticmethod
     def report(queue):
         items = queue['items'];active = next((item for item in items if item['state'] in IN_FLIGHT), None)
-        return dict(stage=queue['stage'], queue=True, total=len(items), current=active['name'] if active else None,
+        return dict(stage=queue['stage'], queue=True, download_only=queue.get('download_only',False), total=len(items), current=active['name'] if active else None,
             current_id=active['clip'] if active else None, completed=[i['name'] for i in items if i['state'] in ('ready','approved')],
             failed=[dict(name=i['name'], error=i['error']) for i in items if i['state'] in ('error', 'interrupted')],
             skipped=[i['name'] for i in items if i['state'] == 'skipped'], deferred=[i['name'] for i in items if i['state'] == 'deferred'])

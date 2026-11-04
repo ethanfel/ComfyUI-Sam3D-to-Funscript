@@ -44,6 +44,15 @@ export function folderUpload({folder, saveEdits}) {
             $('dataset-video-upload').disabled=!supported||parentBusy||locked||!videos||!keyReady||!state?.authenticated||!$('dataset-repo').value.trim();
             $('dataset-video-simulate').disabled=!supported||parentBusy||locked||!videos||!keyReady;
         }
+        if($('dataset-cleanup')){
+            $('dataset-cleanup').hidden=!state?.dataset_cleanup;
+            const unavailable=!supported||parentBusy||locked||!keyReady||!state?.authenticated||!$('dataset-repo').value.trim();
+            const preview=state?.job.stage==='cleanup_ready'&&state.job.repo===$('dataset-repo').value.trim();
+            $('dataset-cleanup-preview').disabled=!!unavailable;
+            $('dataset-cleanup-apply').hidden=!preview;
+            $('dataset-cleanup-apply').disabled=!!unavailable||!preview||!state.job.result.files.length;
+            $('dataset-cleanup-plan').hidden=!preview;
+        }
         $('dataset-repo').disabled=!!locked;
         for(const id of ['dataset-mode','dataset-category','dataset-key','dataset-key-confirm'])$(id).disabled=!!locked;
         forget.disabled=!!locked||!($('dataset-key').value||$('dataset-key-confirm').value||remembered);
@@ -59,6 +68,9 @@ export function folderUpload({folder, saveEdits}) {
             ?'Restart ComfyUI and reload this workspace to enable encrypted uploads.'
             :!state.encryption_available?'Install requirements-dataset.txt in the ComfyUI Python environment.':'';
         $('dataset-support').hidden=supported&&(!state||state.video_metadata===true);
+        if(state?.protected_categories?.length){
+            $('dataset-sync-help').textContent+=' Encrypted-only categories (including subfolders): '+state.protected_categories.join(', ')+'. Their clips stay out of public files; combined sync encrypts their scripts and metadata too.';
+        }
         $('dataset-auth').textContent=!state?'Checking server login…':!state.available
             ?'Install huggingface_hub in the ComfyUI Python environment.'
             :state.authenticated?'Using the Hugging Face login saved on the server.'
@@ -83,8 +95,16 @@ export function folderUpload({folder, saveEdits}) {
         const scriptCounts=Number.isInteger(scriptResult?.uploaded_files)?`${scriptResult.uploaded_files} script/metadata files uploaded · ${scriptResult.unchanged_files||0} unchanged`:'';
         if(scriptCounts)counts=job.combined&&videoJob?`${scriptCounts} · Media: ${counts}`:`${counts} · ${scriptCounts}`;
         const skipped=job.summary?.skip_counts||{},omitted=Object.entries(skipped).map(([why,n])=>`${n} ${why}`).join(' · ');
-        const title=job.combined?'Sync':videoJob?'Encrypted video upload':job.encrypted?'Encrypted upload':'Upload';
-        $('dataset-progress').textContent=errorText|| (job.stage==='building'||job.stage==='scanning'?(videoJob?'Finding videos across the whole library…':'Preparing saved scripts and metadata…')
+        const title=job.cleanup?'Cleanup':job.combined?'Sync':videoJob?'Encrypted video upload':job.encrypted?'Encrypted upload':'Upload';
+        if(job.cleanup)counts='';
+        if(job.stage==='cleanup_ready'&&$('dataset-cleanup-list')){
+            const plan=job.result;
+            $('dataset-cleanup-summary').textContent=`${plan.public_clips} public clip records · ${plan.media_files} encrypted media files missing locally · ${plan.files.length} published files to remove. ${plan.protected_media?`${plan.protected_media} media files kept because their index ownership could not be verified.`:''}`;
+            $('dataset-cleanup-list').replaceChildren(...plan.missing.map(row=>{const li=document.createElement('li');li.textContent=`${row.name} · ${row.kind}${row.media_kind?' · '+row.media_kind:''}${row.categories?.length?' · '+row.categories.join(', '):''}`;return li;}));
+        }
+        $('dataset-progress').textContent=errorText|| (job.stage==='cleanup_ready'?'Cleanup preview ready. Nothing removed. Review the list under More sync options.'
+            :job.stage==='cleaned'?`Cleanup complete · ${job.result.deleted_files} published files removed. Local files unchanged.`
+            :job.stage==='building'||job.stage==='scanning'?(job.cleanup?'Comparing the whole library with Hugging Face…':videoJob?`Checking video content · ${job.current||0} / ${summary?.video_files||0} files…`:'Preparing saved scripts and metadata…')
             :job.stage==='encrypting'?(videoJob?`Encrypting file ${job.current} / ${summary?.video_files}…`:'Encrypting new or changed scripts and metadata…')
             :job.stage==='verifying'?(videoJob?`Verifying file ${job.current} / ${summary?.video_files}…`:'Verifying decryption and file checksums…')
             :job.stage==='uploading'?`Uploading to ${job.repo}… ${counts}`
@@ -105,15 +125,16 @@ export function folderUpload({folder, saveEdits}) {
             link.href=`https://huggingface.co/datasets/${encodeURIComponent(last.repo.split('/')[0])}/${encodeURIComponent(last.repo.split('/')[1])}`;
             link.textContent=`${previous?'Previous successful upload':'Open uploaded dataset'} · ${last.combined?(last.encrypted?'encrypted scripts + encrypted videos':'public scripts + encrypted videos'):last.videos?'encrypted videos':last.encrypted?'encrypted':'unencrypted'} · ${last.repo} · ${new Date(last.finished_at).toLocaleString()}${last.result?.bundle?' · '+last.result.bundle:''}${last.result?.commit?' · commit '+last.result.commit.slice(0,8):''}`;
         }
-        const indexLink=$('dataset-video-index'),index=last?.result?.video_index;
+        const indexJob=job.stage==='cleaned'&&job.result?.video_index?job:last;
+        const indexLink=$('dataset-video-index'),index=indexJob?.result?.video_index;
         const scriptLink=$('dataset-script-bundle'),script=last?.combined?last.script_result:last?.videos?null:last?.result;
         if(scriptLink){
             scriptLink.hidden=!/^bundles\/[a-f0-9]{32}\.s3fenc$/.test(script?.bundle||'')||!script?.commit;
             if(!scriptLink.hidden)scriptLink.href=`${link.href}/resolve/${encodeURIComponent(script.commit)}/${script.bundle}?download=true`;
         }
         if(indexLink){
-            indexLink.hidden=!last?.videos||!/^bundles\/[a-f0-9]{32}\.s3fenc$/.test(index||'')||!last?.result?.commit;
-            if(!indexLink.hidden)indexLink.href=`${link.href}/resolve/${encodeURIComponent(last.result.commit)}/${index}?download=true`;
+            indexLink.hidden=!(indexJob?.videos||indexJob?.cleanup)||!/^bundles\/[a-f0-9]{32}\.s3fenc$/.test(index||'')||!indexJob?.result?.commit;
+            if(!indexLink.hidden)indexLink.href=`https://huggingface.co/datasets/${indexJob.repo.split('/').map(encodeURIComponent).join('/')}/resolve/${encodeURIComponent(indexJob.result.commit)}/${index}?download=true`;
         }
         render();
     }
@@ -150,6 +171,18 @@ export function folderUpload({folder, saveEdits}) {
         }catch(error){errorText=error.message;$('dataset-progress').textContent=errorText;$('dataset-progress').classList.add('error');}
         finally{busy=false;render();}
     }
+    async function cleanup(apply=false){
+        if($(apply?'dataset-cleanup-apply':'dataset-cleanup-preview').disabled)return;
+        const token=apply?state?.job.result?.token:undefined;
+        busy=true;generation++;errorText='';render();
+        try{
+            show(await request('dataset_upload',{repo:$('dataset-repo').value.trim(),encryption_key:$('dataset-key').value,
+                cleanup:apply?'apply':'preview',...(apply?{cleanup_token:token}:{})}));
+        }catch(error){errorText=error.message;$('dataset-progress').textContent=errorText;$('dataset-progress').classList.add('error');}
+        finally{busy=false;render();}
+    }
+    if($('dataset-cleanup-preview'))$('dataset-cleanup-preview').onclick=()=>void cleanup();
+    if($('dataset-cleanup-apply'))$('dataset-cleanup-apply').onclick=()=>void cleanup(true);
     $('dataset-upload').onclick=()=>void start();
     $('dataset-simulate').onclick=()=>void start(true);
     if($('dataset-video-upload'))$('dataset-video-upload').onclick=()=>void start(false,true);

@@ -108,10 +108,10 @@ def _local_turn(times, values, observed, sections, a, b):
     return prediction[1:-1], dict(period_ms=period, fit_error=error, model='local_turn')
 
 
-def _periodic_bridge(times, values, observed, sections, a, b, frame_ms, interrupt):
+def _periodic_bridge(times, values, observed, sections, a, b, frame_ms, interrupt, context_ms=6000):
     same = sections == sections[a]
-    left = np.flatnonzero(observed & same & (times < times[a]) & (times >= times[a-1]-6000))
-    right = np.flatnonzero(observed & same & (times >= times[b]) & (times <= times[b]+6000))
+    left = np.flatnonzero(observed & same & (times < times[a]) & (times >= times[a-1]-context_ms))
+    right = np.flatnonzero(observed & same & (times >= times[b]) & (times <= times[b]+context_ms))
     if min(len(left), len(right)) < 16:
         return None
     duration = min(times[left[-1]]-times[left[0]], times[right[-1]]-times[right[0]])
@@ -159,7 +159,7 @@ def _periodic_bridge(times, values, observed, sections, a, b, frame_ms, interrup
     low, high = np.min(values[context]), np.max(values[context])
     if np.min(prediction) < low-.5*amplitude or np.max(prediction) > high+.5*amplitude:
         return None
-    return prediction[1:-1], dict(period_ms=float(period), fit_error=error, disagreement=agreement, model="periodic")
+    return prediction[1:-1], dict(period_ms=float(period), fit_error=error, disagreement=agreement, model="periodic", context_ms=context_ms)
 
 
 def _short_bridge(times, values, observed, sections, a, b):
@@ -265,6 +265,14 @@ def repeat_gaps(times, values, segments, max_gap_ms=1500, interrupt=None):
             estimate = _local_turn(times, values, observed, sections, a, b)
         if estimate is None:
             estimate = _short_bridge(times, values, observed, sections, a, b)
+        if estimate is None:
+            # A distant change of pace can invalidate the six-second fit even
+            # when the cycles around this gap agree. Narrow the observed context
+            # while retaining both-side fit, support and disagreement checks.
+            for context_ms in (3000, 1500, 750, 500):
+                estimate = _periodic_bridge(times, values, observed, sections, a, b, frame_ms, interrupt, context_ms)
+                if estimate is not None:
+                    break
         if estimate is None:
             continue
         prediction, details = estimate

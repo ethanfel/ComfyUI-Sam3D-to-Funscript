@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
-import {copyTrackToMain,trackProject} from '../assets/timeline.mjs';
+import {copyTrackToMain,trackProject,initializeTimeline} from '../assets/timeline.mjs';
 import {evaluate as curveValue,fitComponentAxis,rebuildAxis,clampActions} from '../assets/curve.mjs';
+import {normalizeStrokes} from '../assets/curve-edit.mjs';
 
 const root=path.resolve('.'),temp=fs.mkdtempSync(path.join(os.tmpdir(),'s3f-motion-tracks-'));
 const output=path.resolve(process.argv[2]||'development/motion-tracks-browser');fs.mkdirSync(output,{recursive:true});
@@ -47,6 +48,16 @@ r=image_region(info)
 split,_=run_timeline(info,{'tracking':[{**r,'end_ms':1480},{**r,'id':'right','start_ms':1480}]},target/'split-image-cache','no-model')
 for source in split['timeline']['sources']:source['data']['metadata']['duration_ms']=3000  # Older extraction metadata.
 (target/'split-image-project.json').write_text(json.dumps(split))
+import numpy as np
+from sam3d_funscript.image_motion import motion_project
+times=np.arange(0,12000,10.)
+seeds=np.array([[120.,120.],[220.,90.]])
+tracks=np.tile(seeds,(len(times),1,1));tracks[:,0,1]-=35*np.sin(times/900*2*np.pi)
+visible=np.ones(tracks.shape[:2],bool);visible[(times>=10800)&(times<11600),0]=False
+gap_region=image_region(info);gap_region.update(end_ms=12000,smoothing_ms=0)
+gap_region['image_motion'].update(signal='vertical',gap_mode='hold')
+gap=motion_project(dict(times_ms=times,seeds=seeds,tracks=tracks,target_count=1,visible=visible,seconds=0),gap_region,info,[[0,12000]])
+(target/'gap-project.json').write_text(json.dumps(combine_projects({'project_0':gap})))
 
 `,temp],{cwd:root,encoding:'utf8'});assert.equal(generated.status,0,generated.stderr);
 const editorId='a'.repeat(32),timelineId='b'.repeat(32);
@@ -719,7 +730,7 @@ try{
     draft.revision++;await evaluate('window.s3fUpdate()');await select('#sectionTrack',drifting.id);
     await click('#tracks .section-current .select-track-range');await flush();
     const normalizationBefore=structuredClone(draft.project);
-    await evaluate('document.querySelector("#normalizationPanel").open=true');await select('#normalizationScope','whole');
+    await evaluate('document.querySelector("#normalizationSettings").open=true');await select('#normalizationScope','whole');
     await click('#previewNormalization');await flush();assert.deepEqual(draft.project,normalizationBefore,'normalization preview never saves edits');
     assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false);
     await click('#cancelNormalization');await flush();assert.deepEqual(draft.project,normalizationBefore);
@@ -739,16 +750,16 @@ try{
     assert.deepEqual(draft.project.timeline.tracks[1].script.actions.filter(p=>p.at<=1740||p.at>=2740),drifting.script.actions.filter(p=>p.at<=1740||p.at>=2740));
     await click('#undo');await flush();
     checks.push('Stroke normalization preview/cancel, strength invalidation, locks, range boundaries and exact Undo; timing, Main and other sources preserved');
-    await select('#normalizationScope','whole');await click('#previewNormalization');await select('#normalizationMode','drift');
-    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),true,'changing modes discards the old preview');
-    assert.equal(await evaluate('document.querySelector("#normalizationLow").parentElement.hidden&&document.querySelector("#normalizationHigh").parentElement.hidden'),true);
-    assert.equal(await evaluate('document.querySelector("#previewNormalization").textContent'),'Preview drift removal');
-    await click('#previewNormalization');await flush();const driftBefore=structuredClone(draft.project);
+    await select('#normalizationScope','whole');await click('#previewNormalization');await click('#previewDrift');
+    assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'the direct drift button replaces the normalization preview');
+    assert.equal(await evaluate('document.querySelector("#normalizationLow").parentElement.hidden||document.querySelector("#normalizationHigh").parentElement.hidden'),false);
+    assert.equal(await evaluate('document.querySelector("#previewDrift").textContent'),'Preview drift removal');
+    await click('#previewDrift');await flush();const driftBefore=structuredClone(draft.project);
     assert.deepEqual(driftBefore.timeline.tracks[1].script,normalizationBefore.timeline.tracks[1].script);
     await click('#cancelNormalization');await flush();assert.deepEqual(draft.project,driftBefore);
-    await click('#previewNormalization');await click('#tracks .section-current .track-lock');
+    await click('#previewDrift');await click('#tracks .section-current .track-lock');
     assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),true,'drift removal respects locks');
-    await click('#tracks .section-current .track-lock');await click('#previewNormalization');await click('#applyNormalization');await flush();
+    await click('#tracks .section-current .track-lock');await click('#previewDrift');await click('#applyNormalization');await flush();
     const driftRemoved=structuredClone(draft.project.timeline.tracks[1].script.actions);
     assert.deepEqual(driftRemoved.map(p=>p.at),drifting.script.actions.map(p=>p.at));
     assert.ok(driftRemoved.some((p,i)=>p.pos!==drifting.script.actions[i].pos));
@@ -756,9 +767,9 @@ try{
     assert.deepEqual(draft.project.scripts,driftBefore.scripts);
     assert.deepEqual(draft.project.timeline.tracks[0],driftBefore.timeline.tracks[0]);
     await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[1].script,driftBefore.timeline.tracks[1].script);
-    await select('#normalizationMode','level');
+    await click('#previewNormalization');await click('#cancelNormalization');
     assert.equal(await evaluate('document.querySelector("#normalizationLow").parentElement.hidden'),false);
-    checks.push('Remove slow drift: mode invalidation, amplitude-preserving preview/apply, hidden height controls, cancel, locks and Undo; Main and other sources preserved');
+    checks.push('Remove slow drift: direct action switching, amplitude-preserving preview/apply, shared settings, cancel, locks and Undo; Main and other sources preserved');
     // The bundled offline editor must include the helper and save its result.
     const normalizationDownloads=temp+'/normalization-downloads';fs.mkdirSync(normalizationDownloads);
     await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:normalizationDownloads});await click('#save');
@@ -767,7 +778,7 @@ try{
     fs.writeFileSync(temp+'/offline.html',normalizationFiles['viewer.html']);
     await call('Page.navigate',{url:base+'/offline.html'});await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'normalization offline editor');
     await select('#sectionTrack',drifting.id);await click('#tracks .section-current .select-track-range');
-    await evaluate('document.querySelector("#normalizationPanel").open=true');await select('#normalizationScope','whole');await click('#previewNormalization');
+    await evaluate('document.querySelector("#normalizationSettings").open=true');await select('#normalizationScope','whole');await click('#previewNormalization');
     assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'normalization works offline');
     await evaluate('document.querySelector("#normalizationPanel").scrollIntoView({block:"start"})');
     fs.writeFileSync(output+'/normalize-strokes-preview.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
@@ -786,7 +797,7 @@ try{
     assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'Main can also be normalized');
     await click('#applyNormalization');await click('#undo');
     checks.push('Offline normalization preview, apply and export; compact source row, Main, Undo and narrow layout');
-    await select('#sectionTrack',drifting.id);await select('#normalizationMode','drift');await click('#previewNormalization');
+    await select('#sectionTrack',drifting.id);await click('#previewDrift');
     assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false,'drift removal works offline');
     await evaluate('document.querySelector("#normalizationPanel").scrollIntoView({block:"center"})');
     assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
@@ -802,9 +813,20 @@ try{
     assert.deepEqual(JSON.parse(driftFiles['project.json']).timeline.tracks[1].script.actions,driftRemoved);
     await click('#undo');
     checks.push('Offline drift removal preview, Apply, Undo and exported curve match the online editor; source controls fit desktop and narrow layouts');
+    // UI preferences survive navigation without modifying the saved curves.
+    await click('#collapseBeats');
+    assert.equal(await evaluate('document.querySelector("#beatBody").hidden'),true);
+    await select('#normalizationStrength','75');
+    const uiBefore=structuredClone(draft);
     // Gain must retain editable detail even when the output is flat at a rail.
     await call('Page.navigate',{url:pageURL});
     await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'overflow online editor');
+    assert.equal(await evaluate('document.querySelector("#beatBody").hidden'),true,'Beats collapse is remembered');
+    assert.equal(await evaluate('document.querySelector("#normalizationStrength").value'),'75','shared cleanup strength is remembered');
+    assert.equal(await evaluate('document.querySelector("#normalizationSettings").open'),true,'shared settings disclosure is remembered');
+    assert.deepEqual(draft,uiBefore,'UI preferences do not create saved edits');
+    await click('#collapseBeats');await select('#normalizationStrength','100');
+
     await select('#sectionTrack','track_1');await click('#tracks .section-current .select-track-range');
     await evaluate('document.querySelector("#range").value="0.02"');await click('#rebuild');await flush();
     const gained=structuredClone(draft.project.timeline.tracks[1]);
@@ -822,8 +844,8 @@ try{
     draft.revision++;await evaluate('window.s3fUpdate()');await select('#sectionTrack','track_1');
     await click('#tracks .section-current .select-track-range');await flush();
     const overflowBefore=structuredClone(draft.project),fullCurve=overflowBefore.timeline.tracks[1].curve_actions;
-    await evaluate('document.querySelector("#normalizationPanel").open=true');
-    await select('#normalizationScope','whole');await select('#normalizationMode','drift');await click('#previewNormalization');await flush();
+    await evaluate('document.querySelector("#normalizationSettings").open=true');
+    await select('#normalizationScope','whole');await click('#previewDrift');await flush();
     assert.deepEqual(draft.project,overflowBefore,'overflow preview is non-destructive');
     await evaluate('document.querySelector("#sectionControls").scrollIntoView({block:"start"})');
     fs.writeFileSync(output+'/source-overflow-preview.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
@@ -857,7 +879,7 @@ try{
     await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===2'),'overflow offline editor');
     await select('#sectionTrack','track_1');await click('#tracks .section-current .select-track-range');
     assert.equal(await evaluate('document.querySelector("#sourceOverflowHint").hidden'),false);
-    await evaluate('document.querySelector("#normalizationPanel").open=true');await select('#normalizationMode','drift');await select('#normalizationScope','whole');await click('#previewNormalization');
+    await evaluate('document.querySelector("#normalizationSettings").open=true');await select('#normalizationScope','whole');await click('#previewDrift');
     assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false);
     await click('#applyNormalization');await click('#undo');
     await call('Emulation.setDeviceMetricsOverride',{width:560,height:1100,deviceScaleFactor:1,mobile:false});
@@ -865,5 +887,108 @@ try{
     assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
     fs.writeFileSync(output+'/source-overflow-narrow.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
     checks.push('Unclipped gain, saved reload, expanded source ruler and point edits, rounded drift removal, exact Undo, bounded Main copying and funscripts, offline preservation and narrow layout');
+    // One-click repair edits the source only, persists estimates, and is undoable.
+    draft={...draft,revision:draft.revision+1,project:JSON.parse(fs.readFileSync(temp+'/gap-project.json'))};
+    draft.project.metadata.scene_cuts={times_ms:[5000]};
+    timeline.info.source=structuredClone(draft.project.metadata.source);
+    timeline.scene_cuts={source_id:timeline.info.source_id,times_ms:[5000]};
+    initializeTimeline(draft.project);
+    const offsetTrack=draft.project.timeline.tracks[0];
+    offsetTrack.curve_actions=offsetTrack.curve_actions.map(p=>({...p,pos:p.pos-20}));
+    offsetTrack.script.actions=clampActions(offsetTrack.curve_actions);offsetTrack.edited=true;
+    await call('Page.navigate',{url:pageURL});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===1'),'gap fixture');
+    await click('#tracks .track .select-track-range');await flush();
+    const gapBefore=structuredClone(draft.project),gapTrack=gapBefore.timeline.tracks[0];
+    assert.equal(await evaluate('document.querySelector(".repair-gaps").disabled'),false);
+    await click('.track-lock');assert.equal(await evaluate('document.querySelector(".repair-gaps").disabled'),true);
+    await click('.track-lock');await click('.repair-gaps');await flush();
+    const fixed=structuredClone(draft.project),fixedTrack=fixed.timeline.tracks[0];
+    assert.deepEqual(fixed.scripts,gapBefore.scripts,'Repair does not replace Main before review');
+    assert.deepEqual(fixed.timeline.sources,gapBefore.timeline.sources,'Observed source data remains unchanged');
+    assert.equal(fixedTrack.patterns.length,1);assert.equal(fixedTrack.patterns[0].name,'Repaired tracking gap');
+    assert.ok(fixedTrack.curve_actions.filter(p=>p.at>10900&&p.at<11500).length>10);
+    assert.deepEqual(fixedTrack.curve_actions.filter(p=>p.at<=10790||p.at>=11600),gapTrack.curve_actions.filter(p=>p.at<=10790||p.at>=11600));
+    assert.equal(await evaluate('document.querySelector(".repair-gaps").disabled'),true,'A repair is not repeatedly applied');
+    assert.equal(await evaluate('[...document.querySelectorAll(".curve-correction")].some(e=>e.textContent==="Gaps repaired · Review")'),true);
+    await select('#normalizationScope','whole');await select('#normalizationStrength','100');await select('#normalizationMinSwing','5');
+    for(const [mode,button] of [['drift','#previewDrift'],['level','#previewNormalization']]){
+        await click(button);await flush();assert.deepEqual(draft.project.timeline.tracks[0].curve_actions,fixedTrack.curve_actions,'preview does not edit');
+        await click('#applyNormalization');await flush();
+        const cleaned=draft.project.timeline.tracks[0].curve_actions;
+        const expected=normalizeStrokes(fixedTrack.curve_actions,{start:0,end:12000,mode,unbounded:true,protectedTimes:[5000]}).actions;
+        assert.deepEqual(cleaned.filter(p=>p.at>=10400&&p.at<=11800),expected.filter(p=>p.at>=10400&&p.at<=11800),`${mode} follows the repaired curve without pinning its old baseline`);
+        assert.deepEqual(draft.project.scripts,fixed.scripts);assert.deepEqual(draft.project.timeline.sources,fixed.timeline.sources);
+        await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[0].curve_actions,fixedTrack.curve_actions);
+    }
+    await click('#undo');await flush();assert.deepEqual(draft.project.timeline.tracks[0].curve_actions,gapTrack.curve_actions);
+    await click('.repair-gaps');await flush();
+    await call('Page.navigate',{url:pageURL});await until(()=>evaluate('document.querySelector(".repair-gaps")?.disabled===true'),'saved repair reopened');
+    assert.deepEqual(draft.project.timeline.tracks[0].curve_actions,fixedTrack.curve_actions);
+    // The same nearby controls edit Main or the chosen source, without opening
+    // the advanced pattern menu. Keyboard deletion belongs to the focused curve.
+    for(const target of [null,'track_0']){
+        await evaluate(`window.s3fFolderSelectRange(5100,5300,{track:${JSON.stringify(target)}})`);await flush();
+        const canvas=target?'#sectionCurve':'#curve';
+        await evaluate(`(async()=>{document.querySelector(${JSON.stringify(canvas)}).scrollIntoView({block:'center'});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));})()`);
+        const before=structuredClone(draft.project),get=p=>target?p.timeline.tracks[0].curve_actions:p.scripts.L0.actions;
+        assert.equal(await evaluate('document.querySelector("#selectionTools").hidden'),false);
+        fs.writeFileSync(output+`/selected-curve-tools-${target||'main'}.png`,Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+        await evaluate('document.querySelector("#selectionStart").dispatchEvent(new KeyboardEvent("keydown",{key:"Delete",bubbles:true,cancelable:true}))');
+        await flush();assert.deepEqual(get(draft.project),get(before),'Delete in an input never deletes curve points');
+        await evaluate(`document.querySelector(${JSON.stringify(canvas)}).focus()`);
+        const key=target?'Backspace':'Delete';await call('Input.dispatchKeyEvent',{type:'keyDown',key,code:key,windowsVirtualKeyCode:target?8:46});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key,code:key,windowsVirtualKeyCode:target?8:46});await flush();
+        const expected=get(before).filter((p,i,a)=>!i||i===a.length-1||p.at<5100||p.at>5300);
+        assert.deepEqual(get(draft.project),expected,'Delete reconnects retained points without changing their timing');
+        if(target)assert.deepEqual(draft.project.scripts,before.scripts);else assert.deepEqual(draft.project.timeline.tracks,before.timeline.tracks);
+        await click('#undoSelectionEdit');await flush();assert.deepEqual(get(draft.project),get(before));
+        if(target){
+            await select('#sourceLayout','rows');await click('#deleteSelectedPoints');await flush();assert.deepEqual(get(draft.project),expected);
+            await click('#undoSelectionEdit');await select('#sourceLayout','sections');await flush();assert.deepEqual(get(draft.project),get(before));
+        }
+        await click(target?'.track-lock':'#lockMain');await flush();
+        assert.equal(await evaluate('document.querySelector("#deleteSelectedPoints").disabled&&document.querySelector("#repairSelection").disabled'),true);
+        await click(target?'.track-lock':'#lockMain');await flush();
+        await click('#repairSelection');assert.equal(await evaluate('document.querySelector("#applySelectionRepair").hidden'),false);
+        await flush();assert.deepEqual(get(draft.project),get(before),'pink repair preview leaves the curve unchanged');
+        await click('#cancelSelectionRepair');await flush();assert.deepEqual(get(draft.project),get(before));
+        await click('#repairSelection');await click('#applySelectionRepair');await flush();
+        const repaired=get(draft.project);
+        assert.deepEqual(repaired.filter(p=>p.at<5100||p.at>5300),get(before).filter(p=>p.at<5100||p.at>5300));
+        for(const at of [5100,5300])assert.ok(Math.abs(curveValue(repaired,at)-curveValue(get(before),at))<=.5);
+        assert.equal((target?draft.project.timeline.tracks[0]:draft.project.timeline.main.L0).patterns.at(-1).name,'Repaired selection');
+        await click('#undoSelectionEdit');await flush();assert.deepEqual(get(draft.project),get(before));
+        await evaluate(`window.s3fFolderSelectRange(4900,5100,{track:${JSON.stringify(target)}})`);await click('#repairSelection');await flush();
+        assert.equal(await evaluate('document.querySelector("#applySelectionRepair").hidden'),true,JSON.stringify({target,cuts:draft.project.metadata.scene_cuts,selection:draft.project.timeline.selection,status:await evaluate('document.querySelector("#selectionToolStatus").textContent')}));
+        assert.equal(await evaluate('document.querySelector("#selectionToolStatus").textContent.includes("scene cut")'),true);
+        assert.deepEqual(get(draft.project),get(before));
+    }
+    await evaluate('window.s3fFolderSelectRange(0,0)');await select('#zoom','0');await click('#editPoints');await flush();
+    const pointBefore=structuredClone(draft.project.scripts.L0.actions),point=pointBefore.find(p=>p.at>=6000);
+    assert.ok(point,'dense fixture has the chosen point');
+    await evaluate(`(()=>{const c=document.querySelector('#curve'),r=c.getBoundingClientRect(),v=document.querySelector('#viewRange').dataset;
+        c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,button:2,clientX:r.left+42+(${point.at}-Number(v.start))/(Number(v.end)-Number(v.start))*(r.width-54),clientY:r.top+r.height-25-${point.pos}/100*(r.height-40)}));})()`);
+    await flush();assert.deepEqual(draft.project.scripts.L0.actions,pointBefore.filter(p=>p.at!==point.at),'right-click deletes the nearest individual point even on a dense curve');
+    await click('#undo');await click('#editPoints');await flush();assert.deepEqual(draft.project.scripts.L0.actions,pointBefore);
+    await evaluate('window.s3fFolderSelectRange(10790,11600,{track:"track_0"})');await flush();
+    checks.push('Nearby selection tools on Main and source rows: Delete/Backspace, input guard, exact Undo, locks, pink repair preview/cancel/apply and scene-cut guard');
+    const gapDownloads=temp+'/gap-downloads';fs.mkdirSync(gapDownloads);
+    await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:gapDownloads});await click('#save');
+    await until(()=>fs.readdirSync(gapDownloads).some(n=>n.endsWith('.zip')),'repair ZIP');
+    const gapFiles=unzip(gapDownloads+'/'+fs.readdirSync(gapDownloads).find(n=>n.endsWith('.zip')));
+    fs.writeFileSync(temp+'/offline.html',gapFiles['viewer.html']);await call('Page.navigate',{url:base+'/offline.html'});
+    await until(()=>evaluate('document.querySelectorAll("#tracks .track").length===1'),'offline repaired curve');
+    await click('#deleteSelectedPoints');assert.equal(await evaluate('document.querySelector("#selectionToolStatus").textContent.startsWith("Deleted")'),true);
+    await click('#undoSelectionEdit');
+    await click('#previewDrift');assert.equal(await evaluate('document.querySelector("#applyNormalization").disabled'),false);
+    await click('#applyNormalization');await click('#undo');
+    await evaluate('document.querySelector("#patternPanel").open=true');await click('#removePattern');
+    assert.equal(await evaluate('document.querySelector(".repair-gaps").disabled'),false,'Removing the saved repair restores the held gap offline');
+    await click('.repair-gaps');
+    assert.equal(await evaluate('document.querySelector("#status").textContent.includes("Repaired 1 tracking gap")'),true);
+    await evaluate('document.querySelector(".repair-gaps").scrollIntoView({block:"center"})');
+    fs.writeFileSync(output+'/repair-gaps.png',Buffer.from((await call('Page.captureScreenshot')).data,'base64'));
+    checks.push('Tracking gap repair, drift/normalization across repaired joins, locked-track guard, untouched Main and observations, exact Undo, saved reload, offline export and removable repair');
     assert.deepEqual(errors,[]);fs.writeFileSync(output+'/report.json',JSON.stringify({checks,errors},null,2));console.log(JSON.stringify({checks,errors},null,2));
 }finally{ws?.close();chrome.kill('SIGTERM');await new Promise(r=>server.close(r));}

@@ -1,5 +1,6 @@
 """Editable clip tags and optional CPU image tagging. No media is sent online."""
 import csv
+import os
 import math
 import threading
 import unicodedata
@@ -57,12 +58,18 @@ def civitai_tag_data(identifier, site, token):
         raise ValueError('Civitai did not return tag data. Its tag API may have changed.') from error
 
 
-def civitai_tags(identifier, site, token):
-    return normalize_tags([tag['name'] for tag in civitai_tag_data(identifier, site, token)
+def civitai_tags(identifier, site, token, *, root=None):
+    data = civitai_tag_data(identifier, site, token)
+    if root is not None:
+        from .civitai_metadata import CivitaiMetadata
+        CivitaiMetadata(root).save_tags(str(identifier),site,data)
+    return normalize_tags([tag['name'] for tag in data
                            if isinstance(tag, dict) and isinstance(tag.get('name'), str)])
 
 
 def model_directory():
+    if os.environ.get('S3F_TAGGER_MODEL_DIR'):
+        return Path(os.environ['S3F_TAGGER_MODEL_DIR'])
     import folder_paths
     return Path(folder_paths.models_dir) / 'taggers' / 'wd-swinv2-tagger-v3'
 

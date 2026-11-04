@@ -169,7 +169,7 @@ class TagJobs:
                             if source == 'civitai':
                                 if not settings['id']:
                                     raise ValueError('No Civitai ID in this clip’s filename or download record.')
-                                tags = civitai_tags(settings['id'], job['site'], CivitaiLibrary(self.store.root).token())
+                                tags = civitai_tags(settings['id'], job['site'], CivitaiLibrary(self.store.root).token(), root=self.store.root)
                             else:
                                 if model_error: raise model_error
                                 if tagger is None:

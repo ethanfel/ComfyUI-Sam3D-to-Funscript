@@ -139,7 +139,7 @@ class SpeechPromptTests(unittest.TestCase):
             segment=types.SimpleNamespace(end=2.,words=[word(' Hello',.1,.4),word(' there.',.4,.8),word(' Welcome!',1.5,1.9)])
             model=MagicMock();model.transcribe.return_value=(iter([segment]),types.SimpleNamespace(language='en'))
             factory=MagicMock(return_value=model);backend=types.SimpleNamespace(WhisperModel=factory)
-            job={'settings':DEFAULTS};progress=[]
+            job={'settings':{**DEFAULTS,'speech_device':'cpu'}};progress=[]
             with patch.dict('sys.modules',{'faster_whisper':backend}),patch('sam3d_funscript.foley_media.probe',return_value={'has_audio':True,'duration':2.}),patch('sam3d_funscript.foley_media.command',return_value=np.ones(32000,dtype='<f4').tobytes()):
                 result=transcribe(source,root/'cache',job,lambda:None,progress.append)
                 self.assertEqual(len(result['words']),3);self.assertEqual(len(result['lines']),2)
@@ -177,7 +177,7 @@ class SpeechPromptTests(unittest.TestCase):
         import hashlib
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);source=root/'source.mp4';source.write_bytes(b'fixture');cache=root/'cache';cache.mkdir()
-            options={**DEFAULTS,'speech_detection':'standard'}
+            options={**DEFAULTS,'speech_detection':'standard','speech_device':'cpu'}
             old_id=hashlib.sha256(json.dumps([source_stamp(source),options['speech_model'],'',1],sort_keys=True).encode()).hexdigest()
             (cache/('speech-'+old_id+'.json')).write_text(json.dumps({'id':old_id}))
             model=MagicMock();model.transcribe.side_effect=lambda *a,**kw:(iter([]),types.SimpleNamespace(language='en'))
@@ -190,6 +190,22 @@ class SpeechPromptTests(unittest.TestCase):
                 self.assertEqual(transcribe(source,cache,{'settings':{**options,'speech_detection':'detailed'}},lambda:None,lambda _:None),detailed)
                 recovery.assert_called_once()
             with self.assertRaisesRegex(ValueError,'detection'):settings({**DEFAULTS,'speech_detection':'unknown'})
+
+    def test_batched_recovery_restores_window_clocks_and_deduplicates_overlap(self):
+        word=lambda text,start,end,p=.95:types.SimpleNamespace(word=text,start=start,end=end,probability=p)
+        segment=lambda seek,words,noise=.01:types.SimpleNamespace(seek=seek,words=words,avg_logprob=-.3,no_speech_prob=noise)
+        model=MagicMock();model.frames_per_second=50
+        segments=[segment(0,[word(' Wrong.',.1,.5),word(' Yes!',3.3,3.55)]),
+                  segment(200,[word(' Yes!',4.32,4.56,.9),word(' Yes!',4.8,5.),word(' edge',4.,4.1)]),
+                  segment(400,[word(' invented',9.,9.5)],noise=.99)]
+        original=[dict(text=' Hello.',start_ms=100,end_ms=500,probability=.8)]
+        with patch('sam3d_funscript.foley_speech.batched_segments',return_value=(iter(segments),None)) as batched:
+            result=recover_short_speech(model,np.ones(9*16000),original,'en',9000,lambda:None,lambda _:None,batch_size=8)
+        self.assertEqual(result[0],original[0])
+        self.assertEqual([(w['text'],w['start_ms'],w['end_ms']) for w in result[1:]], [(' Yes!',3300,3550),(' Yes!',3800,4000)])
+        self.assertEqual(batched.call_args.kwargs['clip_timestamps'],[{'start':0.,'end':4.},{'start':4.,'end':8.},{'start':8.,'end':11.}])
+        self.assertEqual(batched.call_args.kwargs['batch_size'],3)
+        model.transcribe.assert_not_called()
 
 
 if __name__=='__main__': unittest.main()

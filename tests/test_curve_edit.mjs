@@ -1,7 +1,22 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {smoothActions,normalizeStrokes} from '../assets/curve-edit.mjs';
+import {smoothActions,normalizeStrokes,deleteSelectedPoints} from '../assets/curve-edit.mjs';
 import {evaluate,validateReference} from '../assets/curve.mjs';
+
+test('Deleting selected points reconnects retained neighbors without moving time or other points',()=>{
+    const actions=[{at:0,pos:50},{at:100,pos:20},{at:150,pos:90},{at:180,pos:0},{at:200,pos:40},{at:300,pos:50}];
+    const before=structuredClone(actions),result=deleteSelectedPoints(actions,140,190);
+    assert.equal(result.removed,2);assert.deepEqual(result.actions,[actions[0],actions[1],actions[4],actions[5]]);
+    assert.equal(evaluate(result.actions,150),30);assert.equal(evaluate(result.actions,180),36);
+    assert.deepEqual(actions,before);validateReference(result);
+    assert.deepEqual(deleteSelectedPoints(actions,0,300).actions,[actions[0],actions.at(-1)],'whole selection retains valid outer anchors');
+    assert.equal(deleteSelectedPoints(actions,150,150).removed,1,'exact point deletion is inclusive');
+    assert.equal(deleteSelectedPoints(actions,151,179).removed,0);
+    assert.equal(deleteSelectedPoints([actions[0]],0,300).removed,0);
+    const unbounded=actions.map(p=>({...p,pos:p.pos-80}));
+    assert.deepEqual(deleteSelectedPoints(unbounded,140,190,{unbounded:true}).actions,[unbounded[0],unbounded[1],unbounded[4],unbounded[5]]);
+    for(const [a,b] of [[NaN,100],[-1,100],[200,100]])assert.throws(()=>deleteSelectedPoints(actions,a,b));
+});
 
 test('Time smoothing reduces a spike and preserves the selected boundaries and outside actions',()=>{
     const actions=[{at:0,pos:20},{at:400,pos:20},{at:500,pos:100},{at:600,pos:20},{at:1000,pos:20}],before=JSON.stringify(actions);

@@ -318,13 +318,19 @@ class S3F_CompareReference:
 
 
 from .processing_nodes import S3F_ProcessingTimeline, S3F_FolderTimeline, S3F_H3ProjectTimeline
-from .foley_nodes import S3F_FoleyGenerate
+from .foley_nodes import S3F_FoleyGenerate, S3F_SpeechBatch
 from .variants_nodes import S3F_VideoVariant
+from .series_nodes import S3F_SeriesBuilder
+from .category_nodes import S3F_CategoryAudit
+from .workspace_nodes import S3F_WorkspaceTask
 
-NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in (S3F_VideoVariant, S3F_FoleyGenerate, S3F_VideoPose, S3F_ReferenceStabilize, S3F_ProcessingTimeline, S3F_FolderTimeline, S3F_H3ProjectTimeline, S3F_LoadPoseCache, S3F_CorePoseAdapter, S3F_AnchorOverride, S3F_BuildMotion, S3F_LoadProject, S3F_PreviewExport, S3F_StandaloneExport, S3F_CompareReference)}
+NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in (S3F_WorkspaceTask, S3F_CategoryAudit, S3F_SeriesBuilder, S3F_SpeechBatch, S3F_VideoVariant, S3F_FoleyGenerate, S3F_VideoPose, S3F_ReferenceStabilize, S3F_ProcessingTimeline, S3F_FolderTimeline, S3F_H3ProjectTimeline, S3F_LoadPoseCache, S3F_CorePoseAdapter, S3F_AnchorOverride, S3F_BuildMotion, S3F_LoadProject, S3F_PreviewExport, S3F_StandaloneExport, S3F_CompareReference)}
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "S3F_CategoryAudit": "Library · Visual Category Review",
+    "S3F_SeriesBuilder": "Library · Build Visual Series",
     "S3F_VideoVariant": "Clip alternatives · Mask / Prompt / H3",
     "S3F_FoleyGenerate": "Clip Foley · Prompt / Audio",
+    "S3F_SpeechBatch": "Library · Extract Original Speech",
     "S3F_VideoPose": "SAM3D Video → Cached Poses", "S3F_LoadPoseCache": "Load SAM3D Pose Cache",
     "S3F_BuildMotion": "Poses → Multi-axis Motion", "S3F_LoadProject": "Load Funscript Project",
     "S3F_PreviewExport": "Preview & Export Funscripts",

@@ -34,6 +34,8 @@ def main():
     decrypt.add_argument('--output', required=True, type=Path)
     decrypt.add_argument('--repo', help='Dataset to fetch earlier bundles required by an incremental snapshot')
     decrypt.add_argument('--revision', help='Pinned commit of the uploaded snapshot (required with --repo)')
+    decrypt.add_argument('--video-index', type=Path, help='Downloaded encrypted video index containing the latest name and categories')
+    decrypt.add_argument('--source-name', help='Choose a location when several index entries share one video bundle')
     encrypted_publish = commands.add_parser('publish-encrypted', help='Upload only an already encrypted snapshot')
     encrypted_publish.add_argument('directory', type=Path)
     encrypted_publish.add_argument('--repo', required=True)
@@ -67,7 +69,17 @@ def main():
             os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
             def read_base(name):
                 return hf_hub_download(args.repo, name, repo_type='dataset', revision=args.revision, endpoint='https://huggingface.co')
-        manifest = decrypt_snapshot(args.bundle, args.output, getpass.getpass('Encryption key: '), read_base=read_base)
+        key = getpass.getpass('Encryption key: ')
+        if args.video_index:
+            from sam3d_funscript.encrypted_videos import read_index, decrypt_video
+            entries = [row for row in read_index(args.video_index, key)['files'] if Path(row['bundle']).name == args.bundle.name
+                       and (not args.source_name or row['metadata'].get('source_name') == args.source_name)]
+            if len(entries) != 1:
+                parser.error('Choose a matching video bundle and use --source-name if it has several locations.')
+            manifest = decrypt_video(args.bundle, args.output, key, index_entry=entries[0])
+        else:
+            if args.source_name: parser.error('--source-name requires --video-index')
+            manifest = decrypt_snapshot(args.bundle, args.output, key, read_base=read_base)
         print(json.dumps({key: manifest[key] for key in ('schema', 'videos', 'variants', 'scripts', 'video_files', 'file', 'bytes', 'kind', 'source_name') if key in manifest}, indent=2))
     elif args.command == 'demo-encryption':
         from sam3d_funscript.encryption_demo import run_demo

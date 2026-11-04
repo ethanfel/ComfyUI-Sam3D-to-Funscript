@@ -10,14 +10,18 @@ from .reference import atomic_json, digest
 from .timeline import GEOMETRY, SOURCE_FIELDS
 
 
-def configuration(region, bounds=True):
-    omitted = {'name', 'enabled', 'locked'}
+def configuration(region, bounds=True, *, detection=False):
+    omitted = {'name', 'enabled', 'locked', 'audio_sync'}
+    if detection:
+        # Automatic ranking/fallback notes can be added after a concrete
+        # detection was cached. They do not change its poses or tracking marks.
+        omitted.add('automatic')
     if not bounds:
         omitted.update(('id', 'start_ms', 'end_ms'))
     return {k: v for k, v in region.items() if k not in omitted}
 
 
-def split_groups(previous, incoming):
+def split_groups(previous, incoming, *, detection=False):
     """Accept exact partitions of unchanged tracking; never infer cache ancestry
     from a user-supplied filename or a region with changed detection settings.
     """
@@ -31,7 +35,7 @@ def split_groups(previous, incoming):
         parts = sorted((r for r in incoming['tracking'] if r['enabled'] and
                         (r['id'] == old['id'] or r['id'] not in old_ids) and
                         old['start_ms'] <= r['start_ms'] < r['end_ms'] <= old['end_ms'] and
-                        configuration(r, False) == configuration(old, False)), key=lambda r: r['start_ms'])
+                        configuration(r, False, detection=detection) == configuration(old, False, detection=detection)), key=lambda r: r['start_ms'])
         if (len(parts) > 1 and parts[0]['id'] == old['id'] and parts[0]['start_ms'] == old['start_ms']
                 and parts[-1]['end_ms'] == old['end_ms']
                 and all(a['end_ms'] == b['start_ms'] for a, b in zip(parts, parts[1:]))):
@@ -44,9 +48,10 @@ def clip_coverage(coverage, start, end):
 
 
 def clip_script(script, start, end):
-    result = deepcopy(script)
+    result = {k: deepcopy(v) for k, v in script.items() if k != 'actions'}
     actions = script['actions']
     if not actions:
+        result['actions'] = []
         return result
     low, high = round(start), round(end)
     times = sorted({low, high, *(a['at'] for a in actions if low <= a['at'] <= high)})
@@ -55,21 +60,21 @@ def clip_script(script, start, end):
     return result
 
 
-def clip_project(project, region):
+def clip_project(project, region, *, clipped_geometry=None):
     start, end = region['start_ms'], region['end_ms']
     times = project['times_ms']
     first, last = bisect_left(times, start), bisect_left(times, end)
     if first == last:
         return None
-    result = deepcopy(project)
-    result.pop('timeline', None)
-    for key in (*GEOMETRY, 'valid', 'raw', 'processed'):
+    sliced = (*GEOMETRY, 'valid', 'raw', 'processed')
+    replaced = {*sliced, 'timeline', 'metadata', 'orientation_hints', 'scripts', 'metrics'}
+    result = {k: deepcopy(v) for k, v in project.items() if k not in replaced}
+    for key in sliced:
         if key in project:
-            result[key] = deepcopy(project[key][first:last])
-    metadata = result['metadata']
-    for key in ('timestamps', 'mask_boxes'):
-        if key in metadata:
-            metadata[key] = metadata[key][first:last]
+            result[key] = clipped_geometry[key] if clipped_geometry is not None and key in GEOMETRY else deepcopy(project[key][first:last])
+    metadata = {k: deepcopy(v[first:last] if k in ('timestamps', 'mask_boxes') else v)
+                for k, v in project['metadata'].items()}
+    result['metadata'] = metadata
     metadata.update(processing_region=deepcopy(region), duration_ms=end,
                     analysed_start_ms=times[first], analysed_end_ms=times[last-1], sample_count=last-first,
                     processing_coverage=clip_coverage(metadata.get('processing_coverage', [[start, end]]), start, end))
@@ -95,12 +100,14 @@ def split_editor(project, groups, plan):
         full = {'schema': result['schema'], **source['data'], **geometry(result, source)}
         children = []
         for region in groups[old['id']]:
-            data = clip_project(full, region)
+            geo_id = 'split_geometry_' + digest([source['geometry'], region['start_ms'], region['end_ms']])[:16]
+            # All anchors/person candidates using this pose sequence share one
+            # clipped geometry. Copying it for every candidate dominated saves.
+            data = clip_project(full, region, clipped_geometry=timeline['geometries'].get(geo_id))
             if data is None:
                 continue
             suffix = digest([source['id'], region])[:16]
             source_id = f"split_{suffix}"
-            geo_id = 'split_geometry_' + digest([source['geometry'], region['start_ms'], region['end_ms']])[:16]
             timeline['geometries'][geo_id] = {k: data[k] for k in GEOMETRY}
             anchor, person = data['config']['target_anchor'], data['config']['target_person']
             label = f"{region['name']} · {anchor.replace('_', ' ')}"
@@ -179,7 +186,7 @@ def retain_splits(store, state, previous, was_current=False):
     from .editor import EditorStore, LOCK as EDITOR_LOCK
     from .processing_timeline import _coverage
     groups = split_groups(previous, state['plan'])
-    if not groups or (state.get('progress') or {}).get('stage') not in (None, 'complete', 'error'):
+    if (state.get('progress') or {}).get('stage') not in (None, 'complete', 'error'):
         return False
     directory = store.directory(state['session']) / 'results' / state['info']['source_id']
     cache_path = directory / 'state.json'
@@ -188,13 +195,21 @@ def retain_splits(store, state, previous, was_current=False):
     cache = json.loads(cache_path.read_text())
     if cache.get('source_id') != state['info']['source_id']:
         return False
+    if not groups:
+        # Retry an already-applied partition that older versions failed to
+        # retain. Only trusted cached regions with unchanged concrete settings
+        # and an exact, contiguous partition can supply the missing ancestry.
+        previous = {**previous, 'tracking': [entry['region'] for entry in cache['regions'].values() if entry.get('region')]}
+        groups = split_groups(previous, state['plan'], detection=True)
+    if not groups:
+        return False
     writes, retained = {}, {}
     old_regions = {r['id']: r for r in previous['tracking']}
     report = deepcopy(state.get('report') or {'regions': []})
     rows = {r['id']: r for r in report.get('regions', [])}
     for parent, parts in groups.items():
         entry = cache['regions'].get(parent)
-        if not entry or configuration(entry.get('region', {})) != configuration(old_regions[parent]):
+        if not entry or configuration(entry.get('region', {}), detection=True) != configuration(old_regions[parent], detection=True):
             continue
         references = sorted((r for r in previous['stabilization'] if r['enabled'] and r['start_ms'] < old_regions[parent]['end_ms'] and r['end_ms'] > old_regions[parent]['start_ms']), key=lambda r: r['id'])
         if old_regions[parent].get('method') == 'image_motion':
@@ -205,7 +220,7 @@ def retain_splits(store, state, previous, was_current=False):
         if not all(path and Path(path).is_file() for path in paths):
             continue
         projects = [json.loads(Path(path).read_text()) for path in paths]
-        if any(configuration(p['metadata'].get('processing_region', {})) != configuration(old_regions[parent]) for p in projects):
+        if any(configuration(p['metadata'].get('processing_region', {}), detection=True) != configuration(old_regions[parent], detection=True) for p in projects):
             continue
         retained[parent] = parts
         rows.pop(parent, None)
@@ -250,6 +265,9 @@ def retain_splits(store, state, previous, was_current=False):
         editor = editors.read(session) if session else None
         if editor:
             editor['project'] = split_editor(editor['project'], retained, state['plan'])
+            from .audio_sync import apply_regions
+            if apply_regions(editor['project'], state['plan']):
+                state['audio_sync_updated'] = dict(revision=state['revision'], editor_revision=editor['revision']+1)
             editor['revision'] += 1; writes[editors.path(session)] = editor
         output = Path(state['project_path']) if state.get('project_path') else None
         if output and output.is_file():

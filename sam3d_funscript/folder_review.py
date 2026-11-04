@@ -33,6 +33,7 @@ def apply_preset(plan, raw):
     for region in result['tracking']:
         if not region.get('automatic') or region['locked']: continue
         region['smoothing_ms']=settings['smoothing_ms']
+        if region['automatic'].get('method') == 'cotracker': continue
         region['automatic']['preferred_anchor']=settings['preferred_anchor']
         if settings['range_mode']=='fixed':
             axes=region.setdefault('settings',{}).setdefault('axis_settings',{})
@@ -44,17 +45,22 @@ def apply_preset(plan, raw):
     return result
 
 
-def preflight(settings, *, needs_tracker=False):
+def preflight(settings, *, needs_tracker=False, automatic_method='sam3d'):
     import folder_paths
     from .automatic import detector_path
     checks=[]; errors=[]
-    for category,key,label in [('detection','model_file','SAM3D model'), *([('cotracker','tracker_model','Stabilization tracker')] if needs_tracker else [])]:
+    if automatic_method not in ('sam3d', 'cotracker'): raise ValueError('Unknown automatic processing method')
+    cotracker = automatic_method == 'cotracker'
+    required=[] if cotracker else [('detection','model_file','SAM3D model')]
+    if needs_tracker or cotracker: required.append(('cotracker','tracker_model','CoTracker'))
+    for category,key,label in required:
         name=settings.get(key,''); path=folder_paths.get_full_path(category,name) if name else None
         if not path or not Path(path).is_file(): errors.append(f'{label} is missing: {name or "choose a model on the node"}')
         else: checks.append(f'{label}: {Path(path).name}')
-    try: checks.append('Person detector: '+detector_path().name)
-    except (ValueError,OSError) as error: errors.append(str(error))
-    if importlib.util.find_spec('ultralytics') is None: errors.append('Install ultralytics in the ComfyUI Python environment.')
+    if not cotracker:
+        try: checks.append('Person detector: '+detector_path().name)
+        except (ValueError,OSError) as error: errors.append(str(error))
+        if importlib.util.find_spec('ultralytics') is None: errors.append('Install ultralytics in the ComfyUI Python environment.')
     return dict(ok=not errors, checks=checks, errors=errors)
 
 

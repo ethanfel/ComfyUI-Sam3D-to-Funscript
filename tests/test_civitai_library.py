@@ -13,8 +13,8 @@ import av
 import numpy as np
 
 from sam3d_funscript.civitai_library import CivitaiLibrary, download_urls, video_extension, media_url, DOWNLOADS, CheckedRedirects
-from sam3d_funscript.civitai_review import CivitaiReview, STAGING
-from sam3d_funscript.folder_store import FolderStore
+from sam3d_funscript.civitai_review import CivitaiReview, STAGING, replace_source
+from sam3d_funscript.folder_store import FolderStore, ENTRY_NAMES
 from sam3d_funscript.processing_store import PlanConflict
 
 REMOTE='https://image.civitai.com/key/uuid/width=450/123.mp4'
@@ -74,11 +74,124 @@ class CivitaiLibraryTests(unittest.TestCase):
         self.assertEqual(result['errors'][0]['folder'],'a'*32)
         scan.assert_not_called();fetch.assert_not_called()
 
+    def test_gallery_status_checks_only_requested_copies_and_fresh_sidecars(self):
+        original=self.local('One/Neutral_civitai_123_original.mp4')
+        self.local('Two/Neutral_civitai_123_original.mp4');self.local('Other/Neutral_civitai_456_original.mp4')
+        original.with_suffix('.funscript').write_text('{"actions":[]}')
+        self.library.catalogue(self.folder)  # The app indexes legacy downloads.
+        with patch.object(self.folders,'scan',side_effect=AssertionError('Full library scan')),patch.object(self.folders,'_entry',wraps=self.folders._entry) as entry:
+            result=self.library.catalogue(self.folder,['123','999'])
+            self.assertEqual(set(result['items']),{'123'});self.assertEqual(len(result['items']['123']),2)
+            self.assertEqual(entry.call_count,2);self.assertEqual(result['unindexed_ids'],[])
+            self.assertIn('Other',result['categories'])
+            self.assertTrue(any(row['processed'] for row in result['items']['123']))
+            original.with_suffix('.funscript').unlink()
+            result=self.library.catalogue(self.folder,['123'])
+            self.assertFalse(any(row['processed'] for row in result['items']['123']))
+
+    def test_managed_gallery_status_works_without_a_full_index_and_keeps_unindexed_ids_explicit(self):
+        self.download('123');self.download('456','Other')
+        state=self.folders.read(self.folder);key=self.folders._entry_key(state)
+        ENTRY_NAMES.pop(key,None)
+        with patch.object(self.folders,'scan',side_effect=AssertionError('Full library scan')),patch.object(self.folders,'_entry',wraps=self.folders._entry) as entry:
+            result=self.library.catalogue(self.folder,['123','999'])
+            self.assertEqual(set(result['items']),{'123'});self.assertEqual(entry.call_count,1)
+            self.assertEqual(result['unindexed_ids'],['999'])
+            self.assertIn('Other',result['categories'])
+            self.assertIn('Example',self.library.add_category(self.folder,'Example',['123'])['categories'])
+            self.assertIn('123',self.library.ignore(self.folder,'123',True,['123'])['ignored'])
+            self.assertEqual(self.library.catalogue(self.folder,[])['items'],{})
+            with self.assertRaises(ValueError):self.library.catalogue(self.folder,['invalid'])
+            with self.assertRaises(ValueError):self.library.catalogue(self.folder,[str(i+1) for i in range(201)])
+
     def test_existing_id_is_reused_without_request_or_move(self):
         path=self.local('Old/Creator_civitai_123_original.mp4')
         with patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
             result=self.library.download(self.folder,'123','New')
         fetch.assert_not_called();self.assertTrue(result['reused']);self.assertEqual(result['entry']['category'],'Old');self.assertTrue(path.exists())
+
+    def test_series_labels_are_local_persistent_and_independent_of_queue_and_copies(self):
+        from sam3d_funscript.folder_queue import FolderQueue
+        with patch('sam3d_funscript.civitai_library.fetch_json') as fetch,patch.object(self.folders,'scan') as scan:
+            result=self.library.save_series(self.folder,dict(id='123',enabled=True,name='  Night walk  ',number=3))
+        self.assertEqual(result,dict(id='123',series=dict(name='Night walk',number=3)))
+        scan.assert_not_called();fetch.assert_not_called()
+        self.assertEqual(self.folders.read(self.folder)['civitai_series'],{'123':result['series']})
+        self.assertNotIn('processing_queue',self.folders.read(self.folder))
+        first=self.local('Old/Creator_civitai_123_original.mp4');second=self.local('Other/Creator_civitai_123_original.mp4')
+        queue=FolderQueue(self.library.root);queue.change(self.folder,'add',{'items':[{'id':'123','category':'Old'}]})
+        catalogue=CivitaiLibrary(self.library.root).catalogue(self.folder)
+        self.assertTrue(catalogue['series_labels']);self.assertEqual(catalogue['series'],{'123':result['series']})
+        self.assertEqual([entry['series'] for entry in catalogue['items']['123']],[result['series']]*2)
+        chosen=next(entry for entry in catalogue['items']['123'] if entry['category']=='Other')
+        self.review.categorize(self.folder,'123',chosen['id'],'New')
+        queue.change(self.folder,'remove',{'key':queue.read(self.folder)['items'][0]['key']})
+        self.assertEqual(self.library.catalogue(self.folder)['series'],{'123':result['series']})
+        self.folders.path(self.folder).unlink()
+        self.assertEqual(CivitaiLibrary(self.library.root).catalogue(self.folder)['series'],{'123':result['series']})
+        self.assertEqual(self.library.save_series(self.folder,dict(id='123',enabled=False)),dict(id='123',series=None))
+        self.assertEqual(self.library.catalogue(self.folder)['series'],{})
+        self.assertTrue(first.is_file());self.assertFalse(second.exists());self.assertTrue((self.videos/'New'/second.name).is_file())
+
+    def test_series_labels_reject_invalid_values_without_replacing_saved_labels(self):
+        self.library.save_series(self.folder,dict(id='123',enabled=True,name='Example',number=1))
+        invalid=[dict(id='../123',enabled=False),dict(id='123',enabled='yes'),dict(id='123',enabled=True,name='',number=1),
+                 dict(id='123',enabled=True,name='bad\nname',number=1),dict(id='123',enabled=True,name='Example',number=True),
+                 dict(id='123',enabled=True,name='Example',number=0),dict(id='123',enabled=True,name='Example',number=1.5)]
+        for options in invalid:
+            with self.assertRaises(ValueError):self.library.save_series(self.folder,options)
+        self.assertEqual(self.folders.read(self.folder)['civitai_series'],{'123':dict(name='Example',number=1)})
+
+    def test_series_insertion_moves_following_labels_atomically_and_recovers_them(self):
+        for identifier,name,number in [('101','Night walk',1),('102','Night walk',2),('103','Night walk',3),('104','Other series',2)]:
+            self.library.save_series(self.folder,dict(id=identifier,enabled=True,name=name,number=number))
+        with patch('sam3d_funscript.civitai_library.fetch_json') as fetch,patch.object(self.folders,'scan') as scan:
+            result=self.library.save_series(self.folder,dict(id='105',enabled=True,name='Night walk',number=2))
+        self.assertEqual(result['shifted'],{'102':dict(name='Night walk',number=3),'103':dict(name='Night walk',number=4)})
+        expected={'101':dict(name='Night walk',number=1),'102':dict(name='Night walk',number=3),'103':dict(name='Night walk',number=4),
+                  '104':dict(name='Other series',number=2),'105':dict(name='Night walk',number=2)}
+        self.assertEqual(self.folders.read(self.folder)['civitai_series'],expected)
+        self.assertNotIn('processing_queue',self.folders.read(self.folder));scan.assert_not_called();fetch.assert_not_called()
+        # Saving the inserted clip again is idempotent; a free slot changes nobody else.
+        self.assertNotIn('shifted',self.library.save_series(self.folder,dict(id='105',enabled=True,name='Night walk',number=2)))
+        self.folders.path(self.folder).unlink()
+        self.assertEqual(self.folders.read(self.folder)['civitai_series'],expected)
+        self.library.save_series(self.folder,dict(id='105',enabled=False))
+        self.assertNotIn('shifted',self.library.save_series(self.folder,dict(id='106',enabled=True,name='Night walk',number=2)))
+        self.assertEqual(self.folders.read(self.folder)['civitai_series']['103']['number'],4)
+
+    def test_series_insertion_overflow_leaves_every_label_unchanged(self):
+        self.library.save_series(self.folder,dict(id='101',enabled=True,name='Example',number=1))
+        self.library.save_series(self.folder,dict(id='102',enabled=True,name='Example',number=2**53-1))
+        before=self.folders.read(self.folder)['civitai_series']
+        with self.assertRaises(ValueError):self.library.save_series(self.folder,dict(id='103',enabled=True,name='Example',number=1))
+        self.assertEqual(self.folders.read(self.folder)['civitai_series'],before)
+
+    def test_series_creator_appends_once_and_continues_after_the_largest_number(self):
+        with patch.object(self.folders,'scan',side_effect=AssertionError('Series creation must not scan media')):
+            first=self.library.save_series(self.folder,dict(id='101',enabled=True,name='Example',append=True))
+            second=self.library.save_series(self.folder,dict(id='102',enabled=True,name='Example',append=True))
+            self.assertEqual(first['series']['number'],1);self.assertEqual(second['series']['number'],2)
+            self.assertEqual(self.library.save_series(self.folder,dict(id='101',enabled=True,name='Example',append=True)),first)
+            self.library.save_series(self.folder,dict(id='103',enabled=True,name='Example',number=10))
+            result=self.library.save_series(self.folder,dict(id='104',enabled=True,name='Example',append=True))
+        self.assertEqual(result['series']['number'],11);self.assertNotIn('shifted',result)
+        self.assertNotIn('processing_queue',self.folders.read(self.folder))
+        self.assertEqual(self.library.catalogue(self.folder,[])['series']['101'],first['series'])
+
+    def test_series_creator_assigns_unique_numbers_to_concurrent_appends(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results=list(pool.map(lambda identifier:CivitaiLibrary(self.library.root).save_series(self.folder,dict(id=str(identifier),enabled=True,name='Example',append=True)),range(101,105)))
+        self.assertEqual(sorted(row['series']['number'] for row in results),[1,2,3,4])
+        self.assertEqual(len(self.folders.read(self.folder)['civitai_series']),4)
+
+    def test_series_creator_rejects_invalid_append_and_overflow_without_changing_labels(self):
+        self.library.save_series(self.folder,dict(id='101',enabled=True,name='Example',number=2**53-1))
+        before=self.folders.read(self.folder)['civitai_series']
+        for options in [dict(id='102',enabled=True,name='Example',append=True),dict(id='102',enabled=True,name='Example',number=1,append='yes'),dict(id='101',enabled=False,append=True)]:
+            with self.assertRaises(ValueError):self.library.save_series(self.folder,options)
+            self.assertEqual(self.folders.read(self.folder)['civitai_series'],before)
 
     def test_browsing_saves_metadata_for_every_local_copy_and_gallery_reuses_it(self):
         first=self.local('Old/Unknown_civitai_123_original.mp4')
@@ -191,13 +304,35 @@ class CivitaiLibraryTests(unittest.TestCase):
               {'id':'bad','name':'invalid'},{'id':46,'name':'bad\nname'}]
         for wrapper in ({'json':{'items':rows}},{'items':rows}):
             with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'result':{'data':wrapper}}) as fetch,patch.object(self.folders,'scan') as scan:
-                result=self.library.search_tags(self.folder,{'query':'  ReAlIsTiC  ','site':'civitai.com','browsingLevel':1})
+                result=self.library.search_tags(self.folder,{'query':'  ReAlIsTiC  ','site':'civitai.com','browsingLevel':1,'force':True})
             self.assertEqual(result,{'query':'realistic','site':'civitai.com','tags':[{'id':'44','name':'realistic'},{'id':'45','name':'realistic style'}]})
             url,token=fetch.call_args.args;self.assertEqual(token,'fixture-secret')
             self.assertEqual(urlsplit(url).hostname,'civitai.com');self.assertEqual(urlsplit(url).path,'/api/trpc/tag.getAll')
             params=json.loads(parse_qs(urlsplit(url).query)['input'][0])['json']
             self.assertEqual(params,{'query':'realistic','entityType':['Image'],'limit':20,'page':1,'nsfwLevel':1})
             scan.assert_not_called()
+
+    def test_tag_search_cache_persists_with_site_rating_and_account_boundaries(self):
+        payload={'result':{'data':{'json':{'items':[dict(id=1,name='walking')]}}}}
+        options=dict(query='walking',site='civitai.red',browsingLevel=1)
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value=payload) as fetch:
+            expected=self.library.search_tags(self.folder,options)
+            self.assertEqual(CivitaiLibrary(self.library.root).search_tags(self.folder,options),expected)
+            self.assertEqual(fetch.call_count,1)
+            self.library.search_tags(self.folder,{**options,'site':'civitai.com'})
+            self.library.search_tags(self.folder,{**options,'browsingLevel':31})
+            self.library.set_token('different-secret')
+            self.library.search_tags(self.folder,options)
+            self.library.search_tags(self.folder,{**options,'force':True})
+            self.assertEqual(fetch.call_count,5)
+        from sam3d_funscript.civitai_tag_cache import TagSearchCache
+        cache=TagSearchCache(self.library.root)
+        self.assertNotIn(b'different-secret',cache.path.read_bytes())
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(cache.path)) as db,db:db.execute('UPDATE searches SET updated=0')
+        with patch('sam3d_funscript.civitai_library.fetch_json',return_value=payload) as fetch:
+            self.library.search_tags(self.folder,options);fetch.assert_called_once()
 
     def test_tag_name_search_empty_errors_and_validation(self):
         with patch('sam3d_funscript.civitai_library.fetch_json',return_value={'result':{'data':{'json':{'items':[]}}}}):
@@ -326,6 +461,42 @@ class CivitaiLibraryTests(unittest.TestCase):
         reopened=CivitaiLibrary(self.library.root);item=reopened.catalogue(self.folder)['items']['123'][0]
         self.assertEqual(item['id'],entry['id']);self.assertTrue(item['civitai_temporary'])
         self.assertEqual(reopened.folders.editors.read(entry['editor_session']),editor)
+
+    def test_compact_approval_moves_without_library_scans_or_video_copy(self):
+        entry=self.download()['entry'];editor=self.edit(entry)
+        old_path=self.videos/entry['name'];inode=old_path.stat().st_ino
+        with patch.object(self.folders,'scan',side_effect=AssertionError('No library scan')),\
+             patch('sam3d_funscript.civitai_review.shutil.copyfileobj',side_effect=AssertionError('No byte copy')):
+            result=self.review.approve(self.folder,entry['id'],'Final',editor['revision'],compact=True)
+            current,path=self.folders.entry(self.folder,entry['id'])
+            self.assertEqual(result['listing']['entries'],[current])
+            self.assertTrue(result['listing']['partial']);self.assertEqual(current['status'],'approved')
+            self.assertEqual(path.stat().st_ino,inode);self.assertFalse(old_path.exists())
+            self.assertEqual(path.read_bytes(),self.fixture.read_bytes())
+            # Next open resolves the relocated stable ID without rebuilding names.
+            self.assertEqual(self.folders.open(self.folder,entry['id'])['name'],current['name'])
+
+    def test_compact_approval_falls_back_to_copy_when_links_are_unavailable(self):
+        entry=self.download()['entry'];editor=self.edit(entry)
+        with patch('sam3d_funscript.civitai_review.os.link',side_effect=OSError(errno.EXDEV,'Different disks')):
+            result=self.review.approve(self.folder,entry['id'],'Final',editor['revision'],compact=True)
+        current=result['listing']['entries'][0];self.assertEqual(current['status'],'approved')
+        self.assertEqual((self.videos/current['name']).read_bytes(),self.fixture.read_bytes())
+        self.assertFalse((self.videos/entry['name']).exists())
+
+    def test_relocation_updates_nested_references_without_visiting_pose_arrays(self):
+        class PoseArray(list):
+            def __iter__(self):raise AssertionError('Pose samples do not contain paths')
+        samples=PoseArray([[[1.,2.,3.]]]);actions=PoseArray([{'at':0,'pos':50}])
+        source={'points':samples,'scripts':{'L0':{'actions':actions}},'metadata':{'source':{'path':'old'},'source_id':'old-id'},
+                'timeline':{'geometries':{'other':{'pixels':samples}},'sources':[{'data':{'metadata':{'source':{'path':'old'}}}}]},
+                'references':[{'path':'old'}]}
+        moved=replace_source(source,'old','new','old-id','new-id')
+        self.assertIs(moved['points'],samples);self.assertIs(moved['timeline']['geometries']['other']['pixels'],samples)
+        self.assertIs(moved['scripts']['L0']['actions'],actions)
+        self.assertEqual(moved['metadata'],{'source':{'path':'new'},'source_id':'new-id'})
+        self.assertEqual(moved['timeline']['sources'][0]['data']['metadata']['source']['path'],'new')
+        self.assertEqual(moved['references'],[{'path':'new'}]);self.assertEqual(source['metadata']['source']['path'],'old')
 
     def test_approval_moves_video_and_exact_scripts_keeps_edits_locks_notes_and_identity(self):
         entry=self.download()['entry'];editor=self.edit(entry)
@@ -497,7 +668,8 @@ class CivitaiLibraryTests(unittest.TestCase):
 
     def test_approval_failure_recovers_staged_clip_and_leaves_no_partial_library_files(self):
         entry=self.download()['entry'];editor=self.edit(entry)
-        with patch('sam3d_funscript.civitai_review.shutil.copyfileobj',side_effect=OSError('Disk full')),self.assertRaises(OSError):
+        with patch('sam3d_funscript.civitai_review.os.link',side_effect=OSError(errno.EXDEV,'Different disks')),\
+             patch('sam3d_funscript.civitai_review.shutil.copyfileobj',side_effect=OSError('Disk full')),self.assertRaises(OSError):
             self.review.approve(self.folder,entry['id'],'Dance',editor['revision'])
         self.assertTrue((self.videos/entry['name']).exists());self.assertEqual(list((self.videos/'Dance').iterdir()),[])
         self.assertEqual(self.folders.editors.read(entry['editor_session'])['project']['scripts'],editor['project']['scripts'])
@@ -506,7 +678,8 @@ class CivitaiLibraryTests(unittest.TestCase):
 
     def test_restart_rolls_back_an_uncommitted_category_transfer(self):
         entry=self.download()['entry'];editor=self.edit(entry)
-        with patch('sam3d_funscript.civitai_review.shutil.copyfileobj',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+        with patch('sam3d_funscript.civitai_review.os.link',side_effect=OSError(errno.EXDEV,'Different disks')),\
+             patch('sam3d_funscript.civitai_review.shutil.copyfileobj',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
             self.review.approve(self.folder,entry['id'],'Dance',editor['revision'])
         self.assertTrue(self.review.journal_path(self.folder).exists())
         reopened=CivitaiLibrary(self.library.root);item=reopened.catalogue(self.folder)['items']['123'][0]

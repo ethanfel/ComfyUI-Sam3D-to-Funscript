@@ -1,19 +1,27 @@
 import {workflowHost} from './workflow-host.mjs';
-import {folderFoley} from './folder-foley.mjs?v=lora-search-1';
-import {matchesCategory,categoryChoices,categoryPlayback,categoryPicker} from './folder-categories.mjs?v=category-picker-1';
-import {civitaiBrowser} from './civitai-browser.mjs?v=multiselect-1';
+import {handoffPlayhead,restoreFramePlayhead} from './video-preview.mjs?v=playhead-sync-1';
+import {folderFoley} from './folder-foley.mjs?v=speech-batching-1';
+import {matchesCategory,categoryChoices,categoryPlayback,categoryPicker} from './folder-categories.mjs?v=category-manager-1';
+import {civitaiBrowser} from './civitai-browser.mjs?v=cotracker-drafts-1';
 const uuid=()=>[...crypto.getRandomValues(new Uint8Array(16))].map(value=>value.toString(16).padStart(2,'0')).join('');
 const $=id=>document.getElementById(id),params=new URLSearchParams(location.search),folder=params.get('folder'),node=params.get('node'),client=uuid();
 const approvalCategoryPicker=categoryPicker($('approval-category'),()=>[...$('approval-categories').options].map(option=>option.value));
 let listing=null,selected=null,current=null,busy=false,batching=false,batchStarting=false,queuedClip=null,reviewDirty=false,refreshing=false;
 let variants=null,variantsLoading=null,variantsActive=false;
+let categories=null,categoriesLoading=null,categoriesActive=false;
+let series=null,seriesLoading=null,seriesActive=false;
 let tagsDirty=false,tagger=null,taggerLoading=null;
 let assessingDrafts=false,stopAssessing=false,assessingClip=null,assessmentMessage='';
 let reviewPool='all',qualityDirty=false,retainedReviewClip=null;
+let reviewSave=null,reviewSaveTimer;
+const queueReviewKey=`s3f-folder-queue-review:${folder}`;
+let queueReviewFilter=null;
+try{const saved=localStorage.getItem(queueReviewKey);if(['all','finished'].includes(saved))queueReviewFilter=saved;}catch{}
 const assessmentErrors=new Map();
 let uploader=null,uploaderLoading=null;
 let issues=[],issueIndex=-1,versions=[],compared=false,presetLoading=false,presetRequest=0;
-let listingRequest=null,listingGeneration=0,lastListingRefresh=0,reviewGeneration=0;
+let listingRequest=null,listingGeneration=0,lastListingRefresh=0,reviewGeneration=0,versionGeneration=0,listingPollToken=null;
+let listingPollInFlight=false;
 let intensityEstimate=null,intensityRequest=null,intensityRetry=0;
 let civitaiReview=false,civitaiReviewClip=null,activeEditor='timeline';
 let approvalClip=null,categorySource='';
@@ -37,8 +45,20 @@ for(const button of document.querySelectorAll('[data-folder-tool]'))button.oncli
     }
 };
 const pending=new Map(),frames=new Map(),labels={pending:'Without scripts',ignored:'Skipped for now',approved:'Approved',existing:'Existing funscript'};
+// Private review notes are already persisted by the running server and survive approval/moves.
+const foleyMarker='[Foley needed]';
+const markedForFoley=entry=>(entry?.note||'').includes(foleyMarker);
+// Older single-line note inputs can remove the separator but preserve the mark.
+const reviewNoteText=note=>(note||'').replace(/\r?\n?\[Foley needed\]/g,'');
+function reviewNote(){
+    const note=reviewNoteText($('note').value);
+    return $('mark-foley').checked?[note,foleyMarker].filter(Boolean).join('\n'):note;
+}
+const foleyMark=$('mark-foley-label'),foleyMarkHome=document.createComment('Local Foley reminder');
+foleyMark.before(foleyMarkHome);
 const foley=folderFoley({folder,videos:()=>[...frames.values()].filter(frame=>frame.dataset.clip===current?.id&&frame.dataset.prepared==='true').flatMap(frame=>[...frame.contentDocument?.querySelectorAll('video')||[]]),categories:()=>subfolderPaths,changed:(id,take,bindings)=>{const entry=listing?.entries.find(e=>e.id===id);if(entry&&(entry.foley!==take||JSON.stringify(entry.foley_categories||[])!==JSON.stringify(bindings))){entry.foley=take;entry.foley_categories=bindings;updateFolderChoices(categoryChoices(listing.entries));render();}}});
-const clipStatus=entry=>entry.status==='pending'&&entry.batch_result==='ready'?'Draft ready for review':labels[entry.status];
+const queueClipStatus=entry=>entry.processing?'Processing':({waiting:entry.draft?'Draft queued for reprocessing':'Waiting for processing',downloading:'Downloading',processing:'Processing',ready:'Queue pass finished',error:'Processing failed',interrupted:'Processing interrupted',deferred:'Processing deferred'})[entry.queue_state]||'';
+const clipStatus=entry=>[entry.status==='pending'&&entry.batch_result==='ready'?'Draft ready for review':labels[entry.status],queueClipStatus(entry),markedForFoley(entry)?'Marked for Foley':''].filter(Boolean).join(' · ');
 let h3=null,h3Loading=null;
 const editorLoads=new Map();
 const cachedClips=new Map();
@@ -70,7 +90,7 @@ const carousel=reviewCarousel(carouselRoot,{
     navigate:delta=>{const id=$('local-panel').hidden?(delta<0?'cv-previous':'cv-next'):(delta<0?'previous':'next');if(!$(id).disabled)$(id).click();}
 });
 function reviewNeighbors(){
-    if(variantsActive)return null;
+    if(variantsActive||categoriesActive||seriesActive)return null;
     if($('local-panel').hidden)return civitaiReview?gallery.reviewCards():null;
     const entries=visibleEntries(),index=entries.findIndex(e=>e.id===current?.id),count=entries.length;
     return {current:listing?.entries.find(e=>e.id===current?.id)||current,
@@ -95,22 +115,23 @@ function renderCarousel(){
 function assessableDrafts(){
     // `draft` only means a timeline was opened: it includes approved clips
     // and empty editor sessions. The review pools identify generated drafts.
-    return audioSyncScope().filter(e=>e.status==='pending'&&e.draft&&['candidate','manual'].includes(e.review_pool)
+    return audioSyncScope().filter(e=>matchesQueueReview(e)&&e.status==='pending'&&e.draft&&['candidate','manual'].includes(e.review_pool)
         &&!e.processing&&!e.audio_sync&&!e.civitai_set_aside);
 }
 function draftCheckScope(){const eligible=assessableDrafts(),unchecked=eligible.filter(e=>e.auto_quality?.version!==listing?.auto_quality_version);return {entries:unchecked.length?unchecked:eligible,recheck:!!eligible.length&&!unchecked.length};}
-function retainingReviewClip(){return !!current&&retainedReviewClip===current.id&&listing?.entries.some(e=>e.id===current.id&&e.status==='pending');}
+function matchesQueueReview(entry){return listing?.h3||reviewPool==='foley'||queueReviewFilter!=='finished'||entry.queue_state==='ready'&&!entry.processing;}
+function retainingReviewClip(){return !!current&&retainedReviewClip===current.id&&listing?.entries.some(e=>e.id===current.id&&e.status!=='ignored');}
 function reviewPoolControls(entry,locked){
     $('review-pools').hidden=!!listing?.h3;
-    const scope=audioSyncScope();
-    for(const [key,label] of [['all','All clips'],['candidate','Ready to review'],['manual','Manual drafts']]){
-        const button=$('pool-'+key),count=key==='all'?scope.length:scope.filter(e=>e.review_pool===key).length;
+    const scope=audioSyncScope().filter(matchesQueueReview);
+    for(const [key,label] of [['all','All clips'],['candidate','Ready to review'],['manual','Manual drafts'],['foley','Foley later']]){
+        const button=$('pool-'+key),count=key==='foley'?audioSyncScope().filter(e=>e.status!=='ignored'&&markedForFoley(e)).length:key==='all'?scope.length:scope.filter(e=>e.review_pool===key).length;
         button.textContent=`${label} · ${count}`;button.setAttribute('aria-pressed',String(reviewPool===key));button.disabled=busy||key!=='all'&&!listing?.curated_review;
     }
     const tagging=scope.filter(e=>e.status==='pending'&&e.auto_tags==='pending').length;
-    $('pool-hint').textContent=(!listing?.curated_review?'Restart ComfyUI after processing finishes to enable review lists.':reviewPool==='candidate'?'4–5 star automatic drafts with a clear source choice already in Main. Preview, then approve or send to Manual drafts.':reviewPool==='manual'?'Drafts to improve or compare source choices, including candidates you sent back.':'Choose Ready to review for a quick approval pass.')+(tagging?` ${tagging} clips awaiting tags.`:'');
-    if(retainingReviewClip()&&!visibleEntries().some(e=>e.id===current.id))$('pool-hint').textContent=(entry?.review_pool&&entry.review_pool!==reviewPool?`Current clip is now in ${entry.review_pool==='candidate'?'Ready to review':'Manual drafts'}.`:'Current clip no longer matches these filters.')+' Kept open so you can finish editing; your list filters are unchanged.';
-    $('pool-hint').hidden=!!listing?.curated_review&&!tagging&&!(retainingReviewClip()&&!visibleEntries().some(e=>e.id===current.id));
+    $('pool-hint').textContent=(!listing?.curated_review?'Restart ComfyUI after processing finishes to enable review lists.':reviewPool==='foley'?'Clips marked for Foley, including approved scripts. Open Foley & voice when ready; uncheck Mark for Foley when finished.':reviewPool==='candidate'?'4–5 star automatic drafts with a clear source choice already in Main. Preview, then approve or send to Manual drafts.':reviewPool==='manual'?'Drafts to improve or compare source choices, including candidates you sent back.':'Choose Ready to review for a quick approval pass.')+(tagging?` ${tagging} clips awaiting tags.`:'');
+    if(retainingReviewClip()&&!visibleEntries().some(e=>e.id===current.id))$('pool-hint').textContent=entry?.processing?'Current clip is processing. Its editors stay visible; editing resumes when processing finishes. Your list filters are unchanged.':(entry?.review_pool&&entry.review_pool!==reviewPool?`Current clip is now in ${entry.review_pool==='candidate'?'Ready to review':'Manual drafts'}.`:'Current clip no longer matches these filters.')+' Kept open so you can finish editing; your list filters are unchanged.';
+    $('pool-hint').hidden=reviewPool!=='foley'&&!!listing?.curated_review&&!tagging&&!(retainingReviewClip()&&!visibleEntries().some(e=>e.id===current.id));
     $('review-pools').title=$('pool-hint').textContent;
     $('manual-next').hidden=!!listing?.h3||entry?.review_pool!=='candidate'||civitaiReview;
     $('manual-next').disabled=busy||locked||!entry||entry.id!==current?.id;
@@ -187,13 +208,13 @@ function tagControls(locked){
 function uploadControls(){
     uploader?.render(listing?.dataset_upload===true,busy||editorLoads.has('motion'));
     if(listing?.dataset_upload&&!uploader&&!uploaderLoading){
-        uploaderLoading=import('./folder-upload.mjs?v=hf-incremental-sync-1').then(({folderUpload})=>{
+        uploaderLoading=import('./folder-upload.mjs?v=hf-content-sync-2').then(({folderUpload})=>{
             uploader=folderUpload({folder,saveEdits:()=>act('prepare-upload',null,{propagate:true})});render();
         }).catch(error=>status('Could not load upload controls: '+error.message,true));
     }
 }
 function workbench(){
-    if(variantsActive){$('clip-workbench').hidden=true;prefetchControls.hidden=true;pauseEditors();return;}
+    if(variantsActive||categoriesActive||seriesActive){$('clip-workbench').hidden=true;prefetchControls.hidden=true;pauseEditors();return;}
     prefetchControls.hidden=false;
     const remote=$('local-panel').hidden;
     const preloadParent=remote&&civitaiReview?$('cv-review-panel'):prefetchHome.parentElement;
@@ -202,7 +223,13 @@ function workbench(){
         else prefetchHome.after(prefetchControls);
     }
     const switching=remote&&civitaiReview&&(!civitaiReviewClip||current?.id!==civitaiReviewClip);
-    $('clip-workbench').hidden=(remote&&(!civitaiReview||!current))||(listing?.h3&&(!h3||!h3.reviewVisible()||!h3.matchesPage(current)))||(!remote&&!listing?.h3&&reviewPool!=='all'&&!retainingReviewClip()&&!visibleEntries().some(e=>e.id===current?.id));
+    if(remote&&civitaiReview){
+        const approve=$('cv-approve');if(approve&&foleyMark.parentElement!==approve.parentElement)approve.before(foleyMark);
+    }else if(foleyMark.parentElement!==foleyMarkHome.parentElement)foleyMarkHome.after(foleyMark);
+    const markEntry=listing?.entries.find(e=>e.id===selected);
+    $('mark-foley').disabled=switching||busy||!markEntry||markEntry.id!==current?.id||markEntry.status==='ignored'
+        ||markEntry.processing||assessingClip===markEntry.id||(batchStarting&&queuedClip===markEntry.id);
+    $('clip-workbench').hidden=(remote&&(!civitaiReview||!current))||(listing?.h3&&(!h3||!h3.reviewVisible()||!h3.matchesPage(current)))||(!remote&&!listing?.h3&&(reviewPool!=='all'||queueReviewFilter==='finished')&&!retainingReviewClip()&&!visibleEntries().some(e=>e.id===current?.id));
     $('clip-workbench').classList.toggle('review-switching',switching);
     $('clip-workbench').inert=switching;
     if(switching)$('clip-workbench').setAttribute('aria-busy','true');else $('clip-workbench').removeAttribute('aria-busy');
@@ -220,6 +247,10 @@ function restoreEditorScroll(frame){
 }
 function showEditor(kind,scroll=false){
     const changed=activeEditor!==kind;
+    if(changed){
+        const clipFrames=[...frames.values()].filter(frame=>frame.dataset.clip===current?.id);
+        handoffPlayhead(clipFrames.find(frame=>frame.dataset.kind===activeEditor),clipFrames.find(frame=>frame.dataset.kind===kind));
+    }
     activeEditor=kind;
     for(const [name,panel]of [['timeline','processing'],['motion','result']]){
         const selected=name===kind,tab=$(`${name}-tab`);
@@ -240,7 +271,10 @@ $('editor-tabs').addEventListener('keydown',event=>{
     event.preventDefault();const kind=event.key==='Home'?'timeline':event.key==='End'?'motion':activeEditor==='timeline'?'motion':'timeline';
     showEditor(kind);$(`${kind}-tab`).focus();
 });
+function closeSeries(){seriesActive=false;series?.deactivate();$('series-panel').hidden=true;$('series-tab').setAttribute('aria-pressed','false');}
 function showLibrary(remote){
+    closeSeries();
+    categoriesActive=false;categories?.deactivate();$('categories-panel').hidden=true;$('categories-tab').setAttribute('aria-pressed','false');
     variantsActive=false;variants?.deactivate();$('variants-panel').hidden=true;$('variants-tab').setAttribute('aria-pressed','false');
     $('local-panel').hidden=remote;$('civitai-panel').hidden=!remote;
     $('local-tab').setAttribute('aria-pressed',String(!remote));$('civitai-tab').setAttribute('aria-pressed',String(remote));
@@ -251,6 +285,8 @@ function showLibrary(remote){
 }
 $('local-tab').onclick=()=>showLibrary(false);$('civitai-tab').onclick=()=>showLibrary(true);
 $('variants-tab').onclick=async()=>{
+    closeSeries();
+    categoriesActive=false;categories?.deactivate();$('categories-panel').hidden=true;$('categories-tab').setAttribute('aria-pressed','false');
     variantsActive=true;$('variants-panel').hidden=false;$('local-panel').hidden=$('civitai-panel').hidden=true;
     for(const id of ['local-tab','civitai-tab','variants-tab'])$(id).setAttribute('aria-pressed',String(id==='variants-tab'));
     gallery.deactivate();workbench();renderCarousel();clearTimeout(prefetchTimer);prefetchTimer=null;
@@ -260,9 +296,30 @@ $('variants-tab').onclick=async()=>{
         if(variantsActive)await variants.activate(listing);
     }catch(error){variantsLoading=null;$('variants-panel').textContent='Could not open Video variants: '+error.message;}
 };
+$('categories-tab').onclick=async()=>{
+    closeSeries();
+    categoriesActive=true;variantsActive=false;variants?.deactivate();gallery.deactivate();
+    $('categories-panel').hidden=false;$('local-panel').hidden=$('civitai-panel').hidden=$('variants-panel').hidden=true;
+    for(const id of ['local-tab','civitai-tab','variants-tab','categories-tab'])$(id).setAttribute('aria-pressed',String(id==='categories-tab'));
+    workbench();renderCarousel();clearTimeout(prefetchTimer);prefetchTimer=null;
+    try{
+        if(!categoriesLoading)categoriesLoading=import('./category-manager.mjs?v=unreviewed-2').then(({categoryManager})=>categories=categoryManager($('categories-panel'),{folder,changed:refresh,openClip:async id=>{showLibrary(false);await act('open',id,{propagate:true});}}));
+        await categoriesLoading;if(categoriesActive)await categories.activate();
+    }catch(error){categoriesLoading=null;$('categories-panel').textContent='Could not open Category manager: '+error.message;}
+};
+$('series-tab').onclick=async()=>{
+    seriesActive=true;categoriesActive=variantsActive=false;categories?.deactivate();variants?.deactivate();gallery.deactivate();
+    $('series-panel').hidden=false;for(const id of ['local-panel','civitai-panel','variants-panel','categories-panel'])$(id).hidden=true;
+    for(const id of ['local-tab','civitai-tab','variants-tab','categories-tab','series-tab'])$(id).setAttribute('aria-pressed',String(id==='series-tab'));
+    workbench();renderCarousel();clearTimeout(prefetchTimer);prefetchTimer=null;
+    try{
+        if(!seriesLoading)seriesLoading=import('./series-builder.mjs?v=author-progress-2').then(({seriesBuilder})=>series=seriesBuilder($('series-panel'),{folder,openBrowser:()=>showLibrary(true),openClip:async id=>{showLibrary(false);await act('open',id,{propagate:true});}}));
+        await seriesLoading;if(seriesActive)await series.activate();
+    }catch(error){seriesLoading=null;$('series-panel').textContent='Could not open Series: '+error.message;}
+};
 function status(text,error=false){
     $('status').textContent=text;$('status').classList.toggle('error',error);
-    $('status').classList.toggle('idle-hint',!error&&['Clip ready. Process, refine and review the result below.','Browse clips with the arrows, or choose folders to bulk process unscripted videos.'].includes(text));
+    $('status').classList.toggle('idle-hint',!error&&(text.startsWith('Library loaded ·')||['Clip ready. Process, refine and review the result below.','Browse clips with the arrows, or choose folders to bulk process unscripted videos.'].includes(text)));
 }
 function motion(){return frames.get(`motion:${current?.editor_session}`)?.contentWindow;}
 function intensityKey(){
@@ -366,12 +423,12 @@ function mixedFolderOrder(entries,firstId=null){
 function visibleEntries(){
     if(!listing)return [];
     const filter=$('filter').value,quality=$('quality-filter').value,autoQuality=listing.h3?'all':$('auto-quality-filter').value,query=$('search').value.toLowerCase();
-    const entries=listing.entries.filter(e=>inSubfolder(e)&&(e.h3?.label||e.name).toLowerCase().includes(query)
-    &&(reviewPool!=='all'&&!listing.h3?e.review_pool===reviewPool:filter==='all'||filter==='active'&&e.status!=='ignored'||filter==='ready'&&e.status==='pending'&&e.batch_result==='ready'||filter==='done'&&['existing','approved'].includes(e.status)||e.status===filter)
+    const entries=listing.entries.filter(e=>matchesQueueReview(e)&&inSubfolder(e)&&(e.h3?.label||e.name).toLowerCase().includes(query)
+    &&(reviewPool==='foley'&&!listing.h3?e.status!=='ignored'&&markedForFoley(e):reviewPool!=='all'&&!listing.h3?e.review_pool===reviewPool:filter==='all'||filter==='active'&&e.status!=='ignored'||filter==='ready'&&e.status==='pending'&&e.batch_result==='ready'||filter==='done'&&['existing','approved'].includes(e.status)||e.status===filter)
     &&(quality==='all'||quality==='low'&&e.quality>=1&&e.quality<=2||Number(quality)===(e.quality||0))
     &&(autoQuality==='all'||autoQuality==='low'&&e.auto_quality?.level>=1&&e.auto_quality.level<=2||Number(autoQuality)===(e.auto_quality?.level||0)));
     if(listing.h3||reviewOrder.mode!=='random')return entries;
-    const scope=JSON.stringify([[...selectedSubfolders].sort(),reviewPool,filter,quality,autoQuality,query]),byId=new Map(entries.map(e=>[e.id,e]));
+    const scope=JSON.stringify([[...selectedSubfolders].sort(),reviewPool,queueReviewFilter,filter,quality,autoQuality,query]),byId=new Map(entries.map(e=>[e.id,e]));
     let ids;
     if(scope!==reviewOrder.scope)ids=mixedFolderOrder(entries,selected);
     else{
@@ -384,7 +441,7 @@ function visibleEntries(){
     return ids.map(id=>byId.get(id));
 }
 function batchStatus(batch){
-    if(!batch)return;
+    if(!batch){$('batch-status').textContent='';return;}
     const stages={complete:'Complete',paused:'Paused after clip',stopped:'Stopped · drafts kept',interrupted:'Interrupted · drafts kept',running:'Processing'};
     const eta=Number.isFinite(batch.eta_seconds)?` · about ${Math.max(1,Math.ceil(batch.eta_seconds/60))} min remaining`:'';
     $('batch-status').textContent=`${stages[batch.stage]||batch.stage} · ${batch.completed.length} / ${batch.total} drafts ready · ${batch.failed.length} failed${batch.current?' · '+batch.current:''}${eta}`
@@ -396,7 +453,11 @@ function civitaiId(entry){
 }
 function categoryEditable(entry){return !!entry&&!listing?.h3&&(entry.civitai_temporary||!!civitaiId(entry));}
 function clipCategory(entry){
-    return entry?.civitai_temporary?entry.category_hint||'':entry?.name.split('/').slice(0,-1).join('/')||'';
+    if(!entry?.civitai_temporary)return entry?.name.split('/').slice(0,-1).join('/')||'';
+    const paths=[...new Set(entry.category_paths||[])];
+    const destinations=paths.filter(path=>!paths.some(other=>other.startsWith(path+'/')));
+    if(destinations.length===1)return destinations[0];
+    return !destinations.length||destinations.includes(entry.category_hint)?entry.category_hint||'':'';
 }
 function render(){
     if(variantsActive)variants?.setListing(listing);
@@ -424,6 +485,7 @@ function render(){
     if(categoryEditable(entry)&&(categoryClipChanged||document.activeElement!==category)){
         const categories=new Set(gallery.categoryNames());
         for(const e of entries){
+            for(const path of e.category_paths||[])categories.add(path);
             if(e.category_hint)categories.add(e.category_hint);
             if(!e.civitai_temporary&&e.name.includes('/'))categories.add(e.name.slice(0,e.name.lastIndexOf('/')));
         }
@@ -443,17 +505,20 @@ function render(){
     $('intensity').title=entry&&!Number.isInteger(entry.intensity)?'Restart ComfyUI after processing finishes to enable saved intensity ratings.':'How intense the motion feels: 1 very gentle to 5 very strong. Independent of quality.';
     $('approve').disabled=busy||locked||editorLoads.has('motion')||!entry||entry.id!==current?.id||entry.status==='ignored'||temporary&&!category.value.trim();$('approve-next').disabled=$('approve').disabled;
     $('approve').title=$('approve-next').title=temporary&&!category.value.trim()?'Choose or type a destination category first.':'';
-    $('ignore').disabled=busy||locked||!entry||entry.status==='ignored';$('ignore-next').disabled=$('ignore').disabled;
+    $('mark-foley-label').hidden=!!listing?.h3;
+    $('ignore').disabled=busy||locked||!entry||entry.status==='ignored';
     $('restore').disabled=busy||locked||entry?.status!=='ignored';$('refresh').disabled=busy;$('open').disabled=busy||!entry;
     $('previous').disabled=$('next').disabled=busy||!visible.some(e=>e.id!==selected);
-    for(const id of ['filter','subfolder','quality-filter','auto-quality-filter','search','clips','review-order'])$(id).disabled=busy;
+    for(const id of ['filter','subfolder','quality-filter','auto-quality-filter','queue-review-filter','search','clips','review-order'])$(id).disabled=busy;
+    $('queue-review-filter').value=reviewPool==='foley'?'all':queueReviewFilter||'all';
+    $('queue-review-filter').disabled=busy||reviewPool==='foley';
     $('reshuffle').disabled=busy||reviewOrder.mode!=='random'||visible.length<2;
     $('reshuffle').hidden=reviewOrder.mode!=='random';
     $('review-order-hint').textContent=reviewOrder.mode==='random'?'Takes turns between folders. Each clip appears once per pass; new clips join at the end.':'Review clips in filename order.';
     $('review-order').title=$('review-order-hint').textContent;
     $('tools-activity').textContent=batching?'Processing in background · open Processing for progress':'';
     renderFolderPicker();
-    const choices=visible.some(e=>e.id===selected)||reviewPool!=='all'&&!retainingReviewClip()?visible:[...(entry?[entry]:[]),...visible];
+    const choices=visible.some(e=>e.id===selected)||(reviewPool!=='all'||queueReviewFilter==='finished')&&!retainingReviewClip()?visible:[...(entry?[entry]:[]),...visible];
     if(document.activeElement!==$('clips'))$('clips').replaceChildren(...choices.map(e=>new Option(`${e.h3?.label||e.name} · ${e.processing?'Processing':clipStatus(e)}${!e.h3&&e.quality?' · '+e.quality+'★':''}${!e.h3&&e.audio_sync?' · Audio sync':''}`,e.id,false,e.id===selected)));
     $('position').textContent=visible.length?`${visible.findIndex(e=>e.id===selected)+1 || '–'} / ${visible.length}`:'No matches';
     const candidates=folderCandidates();
@@ -468,7 +533,7 @@ function render(){
     $('compare').disabled=busy||!$('versions').value;$('restore-version').disabled||=!$('versions').value;$('rate-version').disabled||=!$('versions').value;
     $('clear-compare').disabled=!compared;$('next-issue').disabled=!issues.length;$('refresh-issues').disabled=busy||!current;
     if(!tagsDirty)$('clip-tags').value=(entry?.tags||[]).join(', ');
-    if(!reviewDirty){$('note').value=entry?.note||'';$('quality').value=String(entry?.quality||0);$('audio-sync').checked=entry?.audio_sync===true;$('intensity').value=String(entry?.intensity||0);}
+    if(!reviewDirty){$('note').value=reviewNoteText(entry?.note);$('mark-foley').checked=markedForFoley(entry);$('quality').value=String(entry?.quality||0);$('audio-sync').checked=entry?.audio_sync===true;$('intensity').value=String(entry?.intensity||0);}
     qualitySuggestionControls(entry,locked);
     reviewPoolControls(entry,locked);
     const activeFilters=['filter','quality-filter','auto-quality-filter'].filter(id=>!$(id).closest('label').hidden&&$(id).value!==(id==='filter'?'active':'all'));
@@ -494,20 +559,24 @@ function render(){
 }
 async function refreshResult(clip,{timeline=true}={}){
     if(current?.id!==clip)return;
-    await motion()?.s3fUpdate?.();
-    if(current?.id!==clip)return;
-    if(timeline)await frames.get(`timeline:${current.timeline}`)?.contentWindow.s3fTimelineLoad?.();
+    const results=await Promise.allSettled([
+        motion()?.s3fUpdate?.(),
+        ...(timeline?[frames.get(`timeline:${current.timeline}`)?.contentWindow.s3fTimelineLoad?.()]:[]),
+    ]);
     if(current?.id===clip)await loadReview();
+    const failed=results.find(result=>result.status==='rejected');if(failed)throw failed.reason;
 }
 function useListing(value,refreshed=true,{retainCurrent=true}={}){
-    // Saving a curve can change its review pool. A metadata refresh must not
+    if(queueReviewFilter===null)queueReviewFilter=value.batch?.queue&&['queued','running','paused'].includes(value.batch.stage)?'finished':'all';
+    $('queue-review-filter').value=queueReviewFilter;
+    // Saving or reprocessing can move this clip out of its review filters. A refresh must not
     // collapse the workbench (and its scroll position) while it is being edited.
     const wasVisible=retainCurrent&&!listing?.h3&&!$('local-panel').hidden&&current?.id===selected&&visibleEntries().some(e=>e.id===current.id);
     if(value.partial){
         if(!listing||value.folder!==listing.folder)throw new Error('Refresh the folder before updating this clip.');
         const updates=new Map(value.entries.map(e=>[e.id,e]));
         const entries=listing.entries.map(e=>{const update=updates.get(e.id);updates.delete(e.id);return update||e;}).concat([...updates.values()]);
-        value={...listing,entries,counts:Object.fromEntries(Object.keys(labels).map(state=>[state,entries.filter(e=>e.status===state).length]))};
+        value={...listing,...('batch' in value?{batch:value.batch}:{}),entries,counts:Object.fromEntries(Object.keys(labels).map(state=>[state,entries.filter(e=>e.status===state).length]))};
         refreshed=false;
     }
     listing=value;listingGeneration++;if(refreshed)lastListingRefresh=Date.now();
@@ -522,14 +591,18 @@ function useListing(value,refreshed=true,{retainCurrent=true}={}){
     if(wasVisible&&!visibleEntries().some(e=>e.id===current.id))retainedReviewClip=current.id;
     batchStatus(listing.batch);render();
 }
-function refresh(force=false){
-    if(listingRequest)return force?listingRequest.then(()=>refresh(true)):listingRequest;
+function refresh(force=false,{poll=false}={}){
+    if(listingRequest)return force||!poll&&listingPollInFlight?listingRequest.then(()=>refresh(force)):listingRequest;
     const generation=listingGeneration;
+    listingPollInFlight=poll;
     listingRequest=(async()=>{
         const url=new URL(`../folders/${folder}`,location.href);if(force)url.searchParams.set('refresh','1');
-        const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(120000)});if(!response.ok)throw new Error(await response.text());
-        const value=await response.json();if(generation===listingGeneration)useListing(value);
-    })().finally(()=>{listingRequest=null;});
+        if(poll&&!force&&listingPollToken)url.searchParams.set('poll',listingPollToken);
+        const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(120000)});
+        if(response.status===304){lastListingRefresh=Date.now();return;}
+        if(!response.ok)throw new Error(await response.text());
+        const value=await response.json();if(generation===listingGeneration){listingPollToken=value.poll_token||null;useListing(value);}
+    })().finally(()=>{listingRequest=null;listingPollInFlight=false;});
     return listingRequest;
 }
 function request(action,clip,extra={}){
@@ -545,26 +618,35 @@ function request(action,clip,extra={}){
 async function loadPreset(){
     const generation=++presetRequest;presetLoading=false;
     if(selectedSubfolders.size!==1){$('preset-origin').textContent='Select one folder to edit its preset. Each clip uses its own folder’s saved preset during processing.';render();return;}
-    presetLoading=true;render();
+    presetLoading=true;$('preset-origin').textContent='Loading saved folder settings…';render();
     try{
         const result=await request('preset',null,{subfolder:[...selectedSubfolders][0]});if(generation!==presetRequest)return;
         for(const [key,id]of Object.entries(presetFields))$('preset-'+id).value=(result.settings||defaultPreset)[key];
         $('preset-origin').textContent=result.settings?`Using preset from ${result.subfolder||'the whole folder'}`:'No saved preset · processing uses the node settings until you save one.';
+    }catch(error){
+        if(generation===presetRequest)$('preset-origin').textContent=`Could not load saved folder settings: ${error.message}`;
+        throw error;
     }finally{if(generation===presetRequest){presetLoading=false;render();}}
 }
-async function loadReview(){
-    if(!current)return;const clip=current.id,generation=++reviewGeneration;
-    const [found,saved]=await Promise.all([request('issues',clip),request('versions',clip)]);if(current?.id!==clip||generation!==reviewGeneration)return;
-    issues=found;issueIndex=-1;versions=saved;
+async function loadReview({savedVersions}={}){
+    if(!current)return;const clip=current.id,generation=++reviewGeneration,versionRequest=versionGeneration;
+    const prepared=current.review_bundle;delete current.review_bundle;
+    const [found,saved]=await Promise.all([prepared?.issues??request('issues',clip),savedVersions??prepared?.versions??request('versions',clip)]);if(current?.id!==clip||generation!==reviewGeneration)return;
+    issues=found;issueIndex=-1;
     $('issue-count').textContent=issues.length?`${issues.length} ranges to inspect`:'No review flags found';
     $('issues').replaceChildren(...issues.map((issue,index)=>{const b=document.createElement('button');b.textContent=`${(issue.start_ms/1000).toFixed(1)}–${(issue.end_ms/1000).toFixed(1)}s · ${issue.reason}`;b.onclick=()=>showIssue(index);return b;}));
     motion()?.s3fFolderIssues?.(issues);
-    const old=$('versions').value;$('versions').replaceChildren(new Option('Choose a saved version',''),...versions.map(v=>new Option(`${v.name}${!listing?.h3&&v.quality?' · '+v.quality+'★':''}`,v.id)));if(versions.some(v=>v.id===old))$('versions').value=old;
+    if(versionRequest===versionGeneration)showVersions(saved);
     render();
+}
+function showVersions(saved){
+    versions=saved;
+    const old=$('versions').value;$('versions').replaceChildren(new Option('Choose a saved version',''),...versions.map(v=>new Option(`${v.name}${!listing?.h3&&v.quality?' · '+v.quality+'★':''}`,v.id)));if(versions.some(v=>v.id===old))$('versions').value=old;
 }
 function showIssue(index){issueIndex=index;const issue=issues[index];if(!issue)return;showEditor('motion',true);motion()?.s3fFolderSelectRange?.(issue.start_ms,issue.end_ms,{play:$('autoplay').checked,track:issue.track});}
 function versionFields(){const v=versions.find(v=>v.id===$('versions').value);$('version-name').value=v?.name||'';$('version-quality').value=String(v?.quality||0);$('version-note').value=v?.note||'';render();}
 function shortcuts(event){
+    if(categoriesActive||seriesActive)return;
     if(variantsActive){
         if(event.altKey&&!event.ctrlKey&&!event.metaKey&&!event.repeat&&!event.target.closest?.('input,textarea,select,[contenteditable=true]')){
             const id={ArrowLeft:'vv-prev',ArrowRight:'vv-next'}[event.key];
@@ -578,7 +660,7 @@ function shortcuts(event){
         }return;
     }
     if(!event.altKey||event.ctrlKey||event.metaKey||event.repeat||event.target.closest?.('input,textarea,select,[contenteditable=true]'))return;
-    const action={ArrowLeft:'previous',ArrowRight:'next',Enter:'approve-next',Backspace:'ignore-next'}[event.key];
+    const action={ArrowLeft:'previous',ArrowRight:'next',Enter:'approve-next',Backspace:'ignore'}[event.key];
     if(action){event.preventDefault();if(!$(action).disabled)void act(action);}
     else if(!listing?.h3&&/^[1-5]$/.test(event.key)&&!$('quality').disabled){event.preventDefault();$('quality').value=event.key;$('quality').onchange();void act('review');}
 }
@@ -586,6 +668,11 @@ window.s3fWorkflowHost=()=>workflowHost();
 window.s3fFolderFrames=()=>[...frames].map(([key,frame])=>({key,window:frame.contentWindow}));
 window.s3fFolderEditorVisible=win=>!$('clip-workbench').hidden&&!$('clip-workbench').inert&&[...frames.values()].some(frame=>frame.contentWindow===win&&frame.dataset.kind===activeEditor&&!editorLoads.has(activeEditor));
 window.s3fFolderIdentity=()=>({folder,entry:current});window.s3fHasUnsavedEdits=()=>reviewDirty;
+window.s3fApplyClipUpdates=value=>{
+    if(busy||!listing||value.folder!==folder)return false;
+    for(const entry of value.entries)if(entry.id!==current?.id)removeCachedClip(entry.id);
+    useListing(value);return true;
+};
 window.s3fFolderViewerReady=win=>{
     if(win!==motion())return;win.s3fFolderIssues?.(issues);
     void refreshIntensity();
@@ -640,7 +727,7 @@ function bindEditor(frame){
 }
 function schedulePrefetch(){
     renderCarousel();
-    if(variantsActive)return;
+    if(variantsActive||categoriesActive||seriesActive)return;
     // Preserve candidates while the host saves/opens a clip. Only idle review
     // prepares neighbors; processing jobs never acquire speculative editors.
     if(busy||editorLoads.size||$('local-panel').hidden&&civitaiReview&&!civitaiReviewClip)return;
@@ -648,12 +735,22 @@ function schedulePrefetch(){
     for(const [id,cached] of cachedClips)if(!candidates.some(entry=>sameSessions(entry,cached.entry)))removeCachedClip(id);
     updatePrefetchStatus();
     if(prefetchTimer||!candidates.some(entry=>cachedClips.get(entry.id)?.frames.size!==2))return;
-    prefetchTimer=setTimeout(()=>{
-        prefetchTimer=null;if(variantsActive||busy||editorLoads.size)return;
+    prefetchTimer=setTimeout(async()=>{
+        prefetchTimer=null;if(variantsActive||categoriesActive||seriesActive||busy||editorLoads.size)return;
         // Next has priority. The previous clip is normally already retained.
         for(const entry of cacheCandidates()){
             let cached=cachedClips.get(entry.id);
             if(!cached){cached={entry,frames:new Map()};cachedClips.set(entry.id,cached);}
+            // Prepare settings and review details before the hidden editors.
+            // This never takes a review lease or defers a queued processing job.
+            if(workflowHost()?.s3fPrepareReview&&!cached.bundle){
+                if(cached.preparing)continue;
+                cached.preparing=true;
+                try{cached.bundle=await workflowHost().s3fPrepareReview(entry.id);}
+                catch{if(cachedClips.get(entry.id)===cached)removeCachedClip(entry.id);continue;}
+                finally{cached.preparing=false;}
+                if(cachedClips.get(entry.id)!==cached||busy||editorLoads.size)continue;
+            }
             for(const kind of ['timeline','motion']){
                 if(cached.frames.has(kind))continue;
                 const url=new URL(kind==='motion'?'viewer.html':'processing-timeline.html',location.href);
@@ -697,7 +794,7 @@ function revealEditor(kind){
     // Give the incoming editor a paint before replacing the paused previous clip.
     requestAnimationFrame(()=>requestAnimationFrame(()=>{
         if(editorLoads.get(kind)!==loading||loading.version!==version)return;
-        pauseMedia(frame);frame.dataset.prepared='true';frame.classList.remove('editor-pending');frame.classList.add('editor-reveal');
+        pauseMedia(frame);restoreFramePlayhead(frame);frame.dataset.prepared='true';frame.classList.remove('editor-pending');frame.classList.add('editor-reveal');
         frame.s3fScrollY=loading.scroll;restoreEditorScroll(frame);
         clearEditorLoad(kind);render();
     }));
@@ -711,6 +808,11 @@ window.s3fFolderEditorReady=win=>{
         if(loading.prefetched){
             loading.prefetched=false;loading.revalidating=true;
             const version=loading.version;
+            const expected=current?.snapshot_tags?.[kind];
+            if(expected&&win.s3fSnapshotTag?.()===expected&&!win.s3fHasUnsavedEdits?.()){
+                loading.revalidating=false;delete loading.frame.dataset.prefetch;
+                window.s3fFolderEditorReady(win);return;
+            }
             // Opening still saves the old clip and runs the backend's normal
             // checks. Re-read this draft before exposing any preloaded controls.
             const refresh=kind==='motion'?win.s3fUpdate:win.s3fTimelineLoad;
@@ -770,6 +872,7 @@ function createEditor(descriptor,previous){
 window.s3fFolderCurrent=(entry,descriptors=[])=>{
     // Keep a detached snapshot when ComfyUI hands us reactive node properties.
     if(entry)entry=JSON.parse(JSON.stringify(entry));
+    if(entry?.review_bundle?.foley)foley.preload(entry.id,entry.review_bundle.foley);
     if(entry&&sameSessions(current,entry)&&entry.script_versions===undefined&&current.script_versions!==undefined)
         entry={...entry,script_versions:current.script_versions};
     if(current?.id!==entry?.id){
@@ -798,6 +901,7 @@ window.s3fReconnect=async({hostChanged=false}={})=>{
 window.addEventListener('message',event=>{
     if(event.origin!==location.origin||event.source!==workflowHost())return;
     if(event.data?.type==='s3f-folder-progress'){
+        if(event.data.batch&&current?.id===selected&&visibleEntries().some(e=>e.id===current.id))retainedReviewClip=current.id;
         if(event.data.batch){batchStarting=false;batching=event.data.batch.stage==='running';if(listing){listing.batch=event.data.batch;for(const e of listing.entries)e.processing=batching&&e.id===event.data.batch.current_id;}batchStatus(event.data.batch);render();}
         else if(event.data.text)$('batch-status').textContent=event.data.text;return;
     }
@@ -807,22 +911,45 @@ window.addEventListener('message',event=>{
     }
     if(event.data?.type!=='s3f-folder-result')return;const p=pending.get(event.data.request);if(!p)return;pending.delete(event.data.request);clearTimeout(p.timer);event.data.error?p.reject(new Error(event.data.error)):p.resolve(event.data.result);
 });
+function reviewDraft(){
+    const entry=listing?.entries.find(e=>e.id===selected);
+    return {quality:Number($('quality').value),note:reviewNote(),
+        ...(tagsDirty?{tags:$('clip-tags').value.split(',')}:{}),
+        ...(typeof entry?.audio_sync==='boolean'?{audio_sync:$('audio-sync').checked}:{}),
+        ...(Number.isInteger(entry?.intensity)?{intensity:Number($('intensity').value)}:{}),
+        ...(entry?.intensity_mode?{intensity_mode:$('intensity-auto').checked?'auto':'manual'}:{})};
+}
+function scheduleReviewSave(){
+    if(!workflowHost()?.s3fStandaloneWorkspace)return;
+    clearTimeout(reviewSaveTimer);
+    reviewSaveTimer=setTimeout(()=>{if(!busy&&reviewDirty)void saveReview().catch(error=>status(`Review save failed: ${error.message}`,true));},700);
+}
 async function saveReview(){
+    clearTimeout(reviewSaveTimer);
+    if(reviewSave){await reviewSave;return saveReview();}
     if(!reviewDirty||!selected)return;
-    const entry=listing.entries.find(e=>e.id===selected),supportsAudioSync=typeof entry?.audio_sync==='boolean',audioSync=$('audio-sync').checked;
-    const supportsIntensity=Number.isInteger(entry?.intensity),intensity=Number($('intensity').value);
-    const mode=entry?.intensity_mode?($('intensity-auto').checked?'auto':'manual'):null;
-    const result=await request('review',selected,{quality:Number($('quality').value),note:$('note').value,...(tagsDirty?{tags:$('clip-tags').value.split(',')}:{}),...(supportsAudioSync?{audio_sync:audioSync}:{}),...(supportsIntensity?{intensity}:{}),...(mode?{intensity_mode:mode}:{})});
-    if(supportsAudioSync&&result.entries.find(e=>e.id===selected)?.audio_sync!==audioSync)throw new Error('Audio sync was not saved. Reload the ComfyUI page to load the updated review controls, then try again.');
-    if(supportsIntensity&&mode!=='auto'&&result.entries.find(e=>e.id===selected)?.intensity!==intensity)throw new Error('Intensity was not saved. Reload the ComfyUI page to load the updated review controls, then try again.');
-    if(mode&&result.entries.find(e=>e.id===selected)?.intensity_mode!==mode)throw new Error('Intensity mode was not saved. Reload the ComfyUI page and try again.');
-    if(tagsDirty){const expected=[...new Set($('clip-tags').value.split(',').map(t=>t.normalize('NFKC').toLowerCase().replaceAll('_',' ').trim().replace(/\s+/g,' ')).filter(Boolean))].sort();if(JSON.stringify(expected)!==JSON.stringify(result.entries.find(e=>e.id===selected)?.tags))throw new Error('Tags were not saved. Reload the main ComfyUI tab to load the updated review controls.');}
-    tagsDirty=reviewDirty=false;useListing(result);
+    const clip=selected,body=reviewDraft(),snapshot=JSON.stringify(body);
+    if(body.note.length>2000)throw new Error('Shorten the review note to leave room for the Foley mark.');
+    reviewSave=(async()=>{
+        const result=await request('review',clip,body),saved=result.entries.find(e=>e.id===clip);
+        if(markedForFoley(saved)!==body.note.includes(foleyMarker))throw new Error('The Foley mark was not saved. Retry before approving this clip.');
+        if('audio_sync' in body&&saved?.audio_sync!==body.audio_sync)throw new Error('Audio sync was not saved. Retry before approving.');
+        if('intensity' in body&&body.intensity_mode!=='auto'&&saved?.intensity!==body.intensity)throw new Error('Intensity was not saved. Retry before approving.');
+        if(body.intensity_mode&&saved?.intensity_mode!==body.intensity_mode)throw new Error('Intensity mode was not saved. Retry before approving.');
+        if(body.tags){const expected=[...new Set(body.tags.map(t=>t.normalize('NFKC').toLowerCase().replaceAll('_',' ').trim().replace(/\s+/g,' ')).filter(Boolean))].sort();if(JSON.stringify(expected)!==JSON.stringify(saved?.tags))throw new Error('Tags were not saved. Retry before approving.');}
+        if(selected===clip&&JSON.stringify(reviewDraft())===snapshot)tagsDirty=reviewDirty=false;
+        useListing(result);
+    })();
+    try{await reviewSave;}finally{reviewSave=null;}
+    if(reviewDirty&&selected===clip)return saveReview();
 }
 async function openClip(id){
     const retained=current?.id===id;
     status('Saving edits and opening the next clip…');
     const result=await request('open',id);
+    await acceptOpenedClip(result,id,retained);
+}
+async function acceptOpenedClip(result,id,retained=false){
     if(result?.id!==id||!result.timeline||!result.editor_session)throw new Error('The server returned a different clip. Refresh the folder and retry.');
     // Bind to the acknowledged clip even if the opener has not delivered its
     // updated frame descriptors yet. A queue row must never reuse another video.
@@ -909,9 +1036,11 @@ async function act(action,target=null,extra={}){
         if(action==='clear-compare'){motion()?.s3fFolderCompare?.(null);compared=false;return;}
         if(['save-version','rate-version','restore-version'].includes(action)){
             const requestAction=action.replaceAll('-','_');
-            await request(requestAction,selected,{version:$('versions').value,name:$('version-name').value,quality:Number($('version-quality').value),note:$('version-note').value});
+            const result=await request(requestAction,selected,{version:$('versions').value,name:$('version-name').value,quality:Number($('version-quality').value),note:$('version-note').value});
             if(action==='restore-version'){motion()?.s3fFolderCompare?.(null);compared=false;}
-            await loadReview();status(action==='restore-version'?'Version restored into Main. The previous Main is saved as a recovery version. Approve to export.':'Version saved.');return;
+            if(action==='rate-version'){versionGeneration++;showVersions(result);}
+            else await loadReview({savedVersions:result.versions});
+            status(action==='restore-version'?'Version restored into Main. The previous Main is saved as a recovery version. Approve to export.':'Version saved.');return;
         }
         if(action==='previous'||action==='next'){
             const forward=action==='next',visible=new Set(visibleEntries().map(e=>e.id));
@@ -921,22 +1050,26 @@ async function act(action,target=null,extra={}){
             if(!target){status('No more clips in this filtered view.');return;}
             action='open';
         }
-        const nextAfter=['approve-next','ignore-next','ignore','manual-next'].includes(action);if(nextAfter)action=action.split('-')[0];
+        const nextAfter=['approve-next','ignore','manual-next'].includes(action);if(nextAfter)action=action.split('-')[0];
         const id=target||selected,entry=listing.entries.find(e=>e.id===id);if(!entry)return;
         if(action==='open'){await openClip(id);return true;}
         const temporaryApproval=action==='approve'&&entry.civitai_temporary,category=temporaryApproval?$('approval-category').value.trim():undefined;
+        const nextCandidates=position<0?before:[...before.slice(position+1),...before.slice(0,position)];
+        const approveNext=action==='approve'&&nextAfter?nextCandidates.find(e=>e.id!==id):null;
         if(temporaryApproval&&!category)throw new Error('Choose or type a destination category before approving this temporary clip.');
         let result;
         if(action==='manual'){
             await motion()?.s3fFlush?.();
             const response=await fetch(new URL(`../folders/${folder}/manual_review`,location.href),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clip:id,signature:entry.auto_quality?.signature}),signal:AbortSignal.timeout(30000)});
             if(!response.ok)throw new Error(await response.text());result=await response.json();
-        }else result=await request(temporaryApproval?'civitai_approve':action==='restore'?'ignore':action,id,{ignored:action!=='restore',note:$('note').value,replace:action==='approve'&&entry.existing.length>0,...(temporaryApproval?{category}:{})});
+        }else result=await request(temporaryApproval?'civitai_approve':action==='restore'?'ignore':action,id,{ignored:action!=='restore',note:reviewNote(),replace:action==='approve'&&entry.existing.length>0,...(temporaryApproval?{category}:{}),...(approveNext?{advance_to:approveNext.id}:{})});
         retainedReviewClip=null;
         if(action==='approve'){useListing(result.listing,true,{retainCurrent:false});const saved=listing.entries.find(e=>e.id===id);status(`Approved · ${result.files.length} scripts saved beside ${saved?.name||entry.name}${result.backups?.length?' · previous scripts backed up':''}.`);}
         else{useListing(result,true,{retainCurrent:false});status(action==='manual'?'Moved to Manual drafts. Curves, tags and review notes are kept.':action==='restore'?'Video restored.':'Video skipped for now. Its draft, rating, note and published scripts are kept.');}
+        if(result.opened&&approveNext){await acceptOpenedClip(result.opened,approveNext.id);return;}
+        if(result.advance_error){await loadReview();status(`Approved and saved. Could not open the next clip: ${result.advance_error}`,true);return;}
         if(nextAfter){
-            const candidates=position<0?before:[...before.slice(position+1),...before.slice(0,position)];
+            const candidates=nextCandidates;
             const visible=new Set(visibleEntries().filter(e=>action!=='ignore'||e.status!=='ignored').map(e=>e.id));
             const next=candidates.find(e=>e.id!==id&&visible.has(e.id));
             if(next){await openClip(next.id);return;}
@@ -948,7 +1081,7 @@ async function act(action,target=null,extra={}){
         await loadReview();
     }catch(error){status(error.message,true);if(extra.propagate)throw error;}finally{busy=false;render();}
 }
-for(const id of ['open','approve','approve-next','ignore','ignore-next','restore','previous','next','refresh','review','bulk','retry','preflight','pause','cancel','save-preset','compare','clear-compare','save-version','rate-version','restore-version','refresh-issues','next-issue','bulk-audio-mark','bulk-audio-clear','reprocess'])$(id).onclick=()=>act(id);
+for(const id of ['open','approve','approve-next','ignore','restore','previous','next','refresh','review','bulk','retry','preflight','pause','cancel','save-preset','compare','clear-compare','save-version','rate-version','restore-version','refresh-issues','next-issue','bulk-audio-mark','bulk-audio-clear','reprocess'])$(id).onclick=()=>act(id);
 $('clips').onchange=()=>act('open',$('clips').value);$('versions').onchange=versionFields;
 $('approval-category').oninput=()=>render();
 $('approval-category').onblur=()=>render();
@@ -957,7 +1090,13 @@ $('move-category').onclick=()=>{
     if(entry&&!entry.civitai_temporary)void act('civitai_category',entry.id,{id:civitaiId(entry),category:$('approval-category').value.trim(),localReview:true});
 };
 for(const id of ['filter','quality-filter','auto-quality-filter'])$(id).onchange=()=>{retainedReviewClip=null;render();};
-for(const pool of ['all','candidate','manual'])$('pool-'+pool).onclick=()=>void chooseReviewPool(pool);
+$('queue-review-filter').onchange=()=>{
+    queueReviewFilter=$('queue-review-filter').value;retainedReviewClip=null;
+    try{localStorage.setItem(queueReviewKey,queueReviewFilter);}catch{}
+    discardPrefetch();render();
+};
+for(const pool of ['all','candidate','manual','foley'])$('pool-'+pool).onclick=()=>void chooseReviewPool(pool);
+$('mark-foley').onchange=()=>{reviewDirty=true;void act('review');};
 $('manual-next').onclick=()=>act('manual-next');
 $('auto-quality-current').onclick=()=>{const entry=listing?.entries.find(e=>e.id===selected);if(entry)void analyzeDrafts([entry]);};
 $('auto-quality-batch').onclick=()=>void analyzeDrafts(draftCheckScope().entries);
@@ -985,13 +1124,23 @@ $('search').oninput=()=>{retainedReviewClip=null;render();};$('note').oninput=$(
 $('quality').onchange=()=>{qualityDirty=reviewDirty=true;rememberAutoQuality(false);};
 $('intensity').onchange=()=>{$('intensity-auto').checked=false;reviewDirty=true;render();};
 $('intensity-auto').onchange=()=>{reviewDirty=true;render();void refreshIntensity();};
+for(const id of ['clip-tags','note','quality','audio-sync','intensity','intensity-auto']){
+    $(id).addEventListener(id==='note'||id==='clip-tags'?'input':'change',scheduleReviewSave);
+}
+window.addEventListener('beforeunload',event=>{if(workflowHost()?.s3fStandaloneWorkspace&&(reviewDirty||reviewSave)){event.preventDefault();event.returnValue='';}});
 setInterval(()=>void refreshIntensity(),1000);
 setInterval(async()=>{if(refreshing||busy)return;refreshing=true;try{
     const entry=listing?.entries.find(e=>e.id===current?.id);
     if(current&&(!batchStarting||current.id!==queuedClip)&&!entry?.processing&&!['waiting','downloading','processing'].includes(entry?.queue_state))await request('lease',current.id);
-    if(!busy&&Date.now()-lastListingRefresh>=15000)await refresh();
+    if(!document.hidden&&!categoriesActive&&!seriesActive&&!busy&&Date.now()-lastListingRefresh>=(workflowHost()?.s3fStandaloneWorkspace?60000:15000))await refresh(false,{poll:true});
 }catch{/* Reconnection keeps the current draft. */}finally{refreshing=false;}},8000);
-refresh().then(()=>loadPreset()).then(()=>status('Browse clips with the arrows, or choose folders to bulk process unscripted videos.')).catch(error=>status(error.message,true));
+refresh().then(()=>{
+    status(`Library loaded · ${listing?.entries.length||0} clips. Browse with the arrows or choose a folder.`);
+    if(params.get('view')==='series')$('series-tab').click();
+    // A delayed workflow bridge or preset request is not a library scan.
+    // Keep its progress/error beside the settings without blocking browsing.
+    void loadPreset().catch(()=>{});
+}).catch(error=>status(error.message,true));
 
 // Small, stable DOM: rendering status updates must not reload thumbnails or
 // replace the focused navigation button while a clip is being saved.

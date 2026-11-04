@@ -43,6 +43,18 @@ class DetectionSplitTests(unittest.TestCase):
     def cache(self):
         return json.loads((self.store.directory(self.session)/'results'/self.info['source_id']/'state.json').read_text())
 
+    def test_audio_sync_annotation_splits_without_discarding_saved_detections(self):
+        plan = deepcopy(self.state['plan']); plan['tracking'][0]['audio_sync'] = True
+        self.store.save(self.session, self.state['revision'], plan)
+        saved = self.split()
+        self.assertTrue(saved['result_current'])
+        self.assertTrue(all(r['audio_sync'] for r in saved['plan']['tracking']))
+        for entry in self.cache()['regions'].values():
+            project = json.loads(Path(entry['project_path']).read_text())
+            self.assertTrue(project['metadata']['processing_region']['audio_sync'])
+        self.run_plan(saved['plan'], operation='unfinished')
+        self.extract.assert_not_called()
+
     def test_split_keeps_both_detections_and_clips_all_anchor_sources(self):
         before = deepcopy(self.editors.read(self.editor_session)['project']['scripts'])
         saved = self.split()
@@ -95,6 +107,51 @@ class DetectionSplitTests(unittest.TestCase):
             if source['id'] not in editor['timeline']['latest'].values(): continue
             r = source['data']['metadata']['processing_region']; times = geometry(editor, source)['times_ms']
             self.assertGreaterEqual(times[0], r['start_ms']); self.assertLess(times[-1], r['end_ms'])
+
+    def test_automatic_notes_added_after_detection_do_not_block_split(self):
+        state = self.store.read(self.session)
+        state['plan']['tracking'][0]['automatic'] = dict(version=1, suggest=True, people=[], review=[],
+                                                        method='cotracker', vision_fallback=True)
+        self.store.write(state)
+        before = self.editors.read(self.editor_session)['project']['scripts']
+        saved = self.split()
+        self.assertEqual(saved['retained_splits']['regions'], ['r0', 'right'])
+        self.assertEqual(len(self.editors.read(self.editor_session)['project']['timeline']['tracks']), 4)
+        self.assertEqual(self.editors.read(self.editor_session)['project']['scripts'], before)
+        self.extract.assert_not_called()
+
+    def test_reapply_repairs_saved_split_and_then_is_idempotent(self):
+        state = self.store.read(self.session)
+        old = state['plan']['tracking'][0]
+        state['plan']['tracking'] = [{**old, 'end_ms': 2000}, {**old, 'id': 'right', 'start_ms': 2000}]
+        state['revision'] += 1
+        state['result_current'] = False
+        self.store.write(state)  # Simulate a split saved before this fix.
+        before = self.editors.read(self.editor_session)
+        saved = self.store.save(self.session, state['revision'], state['plan'])
+        self.assertEqual(saved['revision'], state['revision']+1)
+        self.assertEqual(saved['retained_splits']['regions'], ['r0', 'right'])
+        result = self.editors.read(self.editor_session)
+        self.assertEqual(result['revision'], before['revision']+1)
+        self.assertEqual(result['project']['scripts'], before['project']['scripts'])
+        self.assertEqual(len(result['project']['timeline']['tracks']), 4)
+        self.assertFalse(saved['result_current'], 'Recovery must not claim a stale result became current')
+        again = self.store.save(self.session, saved['revision'], saved['plan'])
+        self.assertEqual(again, saved)
+        self.assertEqual(self.editors.read(self.editor_session), result)
+        self.extract.assert_not_called()
+
+    def test_reapply_does_not_adopt_changed_tracking_settings(self):
+        state = self.store.read(self.session)
+        old = state['plan']['tracking'][0]
+        state['plan']['tracking'] = [{**old, 'end_ms': 2000},
+                                    {**old, 'id': 'right', 'start_ms': 2000, 'rois': [[0,0,.5,1]]}]
+        state['revision'] += 1
+        self.store.write(state)
+        before = self.editors.read(self.editor_session)
+        saved = self.store.save(self.session, state['revision'], state['plan'])
+        self.assertEqual(saved, state)
+        self.assertEqual(self.editors.read(self.editor_session), before)
 
     def test_changed_crop_reprocesses_only_the_changed_half(self):
         saved = self.split(); plan = deepcopy(saved['plan'])

@@ -7,9 +7,22 @@ The standalone exporter collects video metadata and completed **saved Main** scr
 **Folder tools → Hugging Face → Sync to Hugging Face** saves current edits, then
 uploads scripts/metadata using the selected mode and backs up all library videos
 and associated audio encrypted. The confirmed key is required before either step
-starts. Public mode leaves scripts/metadata public; Encrypted category keeps that
-category's scripts/metadata encrypted. This does not establish a permanent privacy
-policy for other categories. Category and review filters never restrict video backup.
+starts. Public mode exports scripts/metadata except for encrypted-only categories.
+Uploading an **Encrypted category** permanently protects that category and every
+subfolder from later public exports. Protection is saved separately from the last
+upload mode in `dataset_privacy/<folder>.json` and displayed beside the sync controls.
+A protected physical folder, manual/rule label or Foley category excludes the whole
+clip, even if it also has a public category. Encrypted category exports and encrypted
+video backups still include protected clips. The combined Sync button also uploads
+each protected category's scripts and metadata encrypted, using the same entered
+key and incremental receipts. Category and review filters never
+restrict video backup.
+
+Public refreshes also remove previously published records for protected categories
+instead of retaining them as missing local clips. This removes current public files;
+it does not erase old HF history. A privacy incident additionally requires removing
+the exposed revisions, including any derived refs. The export's privacy sidecar is
+local only and is never included in a public manifest or upload.
 
 Repeat clicks compare content and skip unchanged uploads. Public files are compared
 with the remote manifest by SHA-256; rebuilding a snapshot timestamp alone does not
@@ -149,7 +162,7 @@ The scope is this registered workspace and **all its subfolders**, regardless of
 ## Video backup: always encrypted
 
 The main **Sync to Hugging Face** button includes encrypted video backup. For a
-separate backup, open **Local checks / separate video sync → Sync videos only · encrypted**. It uses
+separate backup, open **More sync options → Sync videos only · encrypted**. It uses
 the same repository and session key as encrypted script uploads. The **Scripts &
 metadata** access choice and its main-category selection apply only to scripts
 and metadata; there is no unencrypted video mode.
@@ -178,8 +191,12 @@ Encryption, authentication checks and publication use bounded memory; a video ma
 be up to 63 GiB. Temporary disk space holds a batch of up to ten files or roughly
 512 MiB, whichever is reached first; a single larger file occupies its own batch.
 Completed batches are checkpointed locally. Retry uses these receipts, the current
-source fingerprint and the remote encrypted manifest to skip unchanged files
-already uploaded with this key. Changing the key or source uploads a new bundle.
+content SHA-256 and the remote encrypted manifest to reuse files already uploaded
+with this key. File hashes are cached against size, times and filesystem identity;
+changed fingerprints are rechecked. Moving, renaming or copying an identical file,
+or changing its Foley classifications, updates the encrypted index without
+encrypting or sending its bytes again. Existing receipts are reused. Changing
+the key or the actual content uploads a new bundle.
 Keep `dataset_uploads/*-videos-*.json` for incremental retries. Receipts never store
 the key; their key check is protected with scrypt. Deleting a local clip does not
 delete its uploaded backup.
@@ -192,6 +209,41 @@ the remaining files. The last successful result shows its commit ID and a
 opaque video bundles. Its contents are encrypted with the same key. The public
 manifest's `video_indexes` list locates these lookup bundles without revealing
 their contents; later script uploads preserve them.
+
+The latest encrypted index owns current names, locations and classifications.
+The metadata inside a reused media bundle describes its first upload. To restore
+current metadata, keep the downloaded bundle's opaque filename and pass the latest
+downloaded encrypted index:
+
+```bash
+python scripts/funscript_dataset.py decrypt 0123456789abcdef0123456789abcdef.s3fenc \
+  --video-index latest-index.s3fenc --output restored-video
+```
+
+When several locations share a bundle, add `--source-name 'Classic/example.mp4'`
+to choose an index entry. Both the index and video are authenticated, and their
+content hashes must agree before restored files are exposed.
+
+### Explicit cleanup
+
+Normal sync continues to keep earlier uploads. **More sync options → Preview
+cleanup of missing clips** compares the entire local library with the selected
+repository and displays missing public Civitai records and encrypted media.
+This preview changes nothing on HF. **Remove listed files from HF** applies the
+reviewed list; changes to the library or repository invalidate the preview.
+Public records are compared repository-wide, so check the list if other libraries
+also publish there. A clip still present locally is kept even when its scripts
+cannot currently be exported. Moves and identical copies do not count as missing.
+
+Cleanup removes missing public indexes/scripts/audio and verified, locally
+receipted encrypted media, updating the catalogs in one commit. Superseded indexes
+owned by this library are replaced with a current encrypted index. Shared media
+and files whose index ownership cannot be verified are kept; other keys can thus
+prevent encrypted media cleanup. Missing receipts cannot authorize deletion.
+Unavailable/downloading media blocks cleanup, and new media must be synced first
+when encrypted media removal is planned. No local clip is deleted. Encrypted
+script snapshots and their incremental bases remain, as do older HF commits;
+this is current-revision cleanup, not a purge of repository history.
 
 Download the wanted opaque bundle and use the existing command:
 
@@ -226,7 +278,7 @@ The exporter keeps all available Main axes and **preserves each script's saved r
 
 Editing an approved saved Main afterward returns the changed result to draft until it is approved again. `--approved-only` filters the export to approved results. The older `--use-folder-approval` flag is still accepted but no longer needed. Initial blank projects and merely imported existing scripts do not contribute script rows; imported scripts explicitly approved in this workspace can be included. Historical source tracks and unsaved browser edits are excluded.
 
-Clips being processed, failed or outdated results do not contribute a fresh script, but their video metadata is still exported. Clips without a Civitai ID are omitted. **Skip for now** (the former Ignore button) only affects local review and bulk processing; it does not exclude an otherwise eligible saved Main script. Civitai IDs come from managed download records or existing `*_civitai_ID_*.mp4` filenames. The summary separates total videos, videos with scripts, and videos with metadata only. Skip counts explain why fresh scripts were omitted; those clips can still have video metadata. A private `SNAPSHOT.local-report.json` beside the dataset directory lists skipped filenames; it is **outside** the public export and is not uploaded.
+Clips being processed, failed or outdated results do not contribute a fresh script, but their video metadata is still exported. Clips without a Civitai ID are omitted. **Skip & next** (the former Ignore button) only affects local review and bulk processing; it does not exclude an otherwise eligible saved Main script. Civitai IDs come from managed download records or existing `*_civitai_ID_*.mp4` filenames. The summary separates total videos, videos with scripts, and videos with metadata only. Skip counts explain why fresh scripts were omitted; those clips can still have video metadata. A private `SNAPSHOT.local-report.json` beside the dataset directory lists skipped filenames; it is **outside** the public export and is not uploaded.
 
 Each build requires a new output directory. A partial build without a complete manifest cannot be published. Check a completed snapshot with:
 

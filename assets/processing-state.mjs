@@ -46,7 +46,7 @@ export function flushSplitEditor(session){
         const finish=error=>{clearTimeout(discovery);clearTimeout(timeout);channel.close();error?reject(error):resolve();};
         const check=()=>{if(!discovering&&!pending.size)finish();};
         const discovery=setTimeout(()=>{discovering=false;check();},250);
-        const timeout=setTimeout(()=>finish(new Error('Motion Studio did not finish saving. Check its tab before splitting.')),15000);
+        const timeout=setTimeout(()=>finish(new Error('Motion Studio did not finish saving. Your split is kept; check its tab before retrying.')),125000);
         channel.onmessage=({data})=>{
             if(data?.request!==request)return;
             if(data.type==='preparing')pending.add(data.editor);

@@ -1,9 +1,13 @@
 """Persistent editor sessions and immutable source revisions for preview reruns."""
 import copy
+import errno
 import hashlib
 import json
+import logging
+import os
 import re
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -202,6 +206,7 @@ def _fill_processing_gaps(project, incoming, axis, mapping):
 def merge_projects(previous, incoming, *, preserve_main=False):
     """Follow changed inputs on unlocked lanes; retain locks and composed sections."""
     old, new = initialize(copy.deepcopy(previous)), initialize(copy.deepcopy(incoming))
+    old_audio_sync = old['metadata'].get('processing_timeline', {}).get('audio_sync_regions', [])
     was_processing_generated = 'processing_timeline' in old['metadata'] and all(
         main.get('processing_generated') for main in old['timeline']['main'].values())
     locked = any(t.get('locked') for t in old['timeline']['tracks']) or any(m.get('locked') for m in old['timeline']['main'].values())
@@ -215,6 +220,9 @@ def merge_projects(previous, incoming, *, preserve_main=False):
         if context:
             old['metadata'].setdefault('processing_timeline', {}).update(
                 {key: copy.deepcopy(context[key]) for key in ('session', 'plan') if key in context})
+            if context.get('plan') is not None:
+                from .audio_sync import apply_regions
+                apply_regions(old, context['plan'])
         return old
     out, timeline = old, old['timeline']
     sources = {s['id']: s for s in timeline['sources']}
@@ -300,6 +308,11 @@ def merge_projects(previous, incoming, *, preserve_main=False):
     out['metadata'].pop('manual_only', None)
     if 'processing_timeline' in new['metadata']:
         out['metadata']['processing_timeline'] = copy.deepcopy(new['metadata']['processing_timeline'])
+        if 'plan' in new['metadata']['processing_timeline'] and (old_audio_sync or
+                any(r.get('audio_sync') for r in new['metadata']['processing_timeline']['plan'].get('tracking', []))):
+            from .audio_sync import apply_regions
+            out['metadata']['processing_timeline']['audio_sync_regions'] = old_audio_sync
+            apply_regions(out, new['metadata']['processing_timeline']['plan'])
         if 'scene_cuts' in new['metadata']:
             out['metadata']['scene_cuts'] = copy.deepcopy(new['metadata']['scene_cuts'])
         else:
@@ -330,8 +343,45 @@ class EditorStore:
 
     def read(self, session):
         with LOCK:
+            return self._read(self.path(session))
+
+    def _read(self, path):
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return self._recover(path)
+
+    def _recover(self, path):
+        # SMB can remove the destination and then reject the rename while a
+        # reader still holds it. The fully written temporary draft is kept.
+        temporary = path.with_suffix('.tmp')
+        try:
+            payload = temporary.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            state = json.loads(payload)
+            if not isinstance(state, dict) or type(state.get('revision')) is not int or state['revision'] < 1:
+                raise ValueError('Invalid editor revision')
+            validate(state['project'])
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise OSError('An unfinished editor save needs recovery. Keep this tab open; its edits have not been replaced.') from error
+        self._replace(temporary, path)
+        logging.warning('Recovered editor draft %s from its unfinished save', path.stem)
+        return state
+
+    def readable_path(self, session):
+        """Keep conditional GETs cheap, but repair a missing snapshot first."""
+        with LOCK:
             path = self.path(session)
-            return json.loads(path.read_text()) if path.is_file() else None
+            try:
+                # A CIFS stat cache may report a file that no longer opens.
+                with path.open('rb'):
+                    pass
+            except FileNotFoundError:
+                if self._recover(path) is None:
+                    return None
+            return path
 
     def video_path(self, session, project):
         source = project['metadata']['source']
@@ -343,7 +393,7 @@ class EditorStore:
         """Read a previous video's edits without changing the active session."""
         with LOCK:
             path = self.video_path(session, project)
-            state = json.loads(path.read_text()) if path.is_file() else None
+            state = self._read(path)
             if state and not same_video(state['project'], project):
                 raise ValueError('Saved editor history does not match this video.')
             return state
@@ -355,21 +405,40 @@ class EditorStore:
         return self.root.parent / state['output'] / 'project.json'
 
     def write(self, session, state):
-        self._write(self.path(session), state)
+        with LOCK:
+            self._write(self.path(session), state)
         return state
 
     @staticmethod
     def _write(path, state):
+        payload = json.dumps(state, separators=(',', ':'), allow_nan=False)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(state, separators=(',', ':'), allow_nan=False))
-        temporary.replace(path)
+        with temporary.open('w') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        EditorStore._replace(temporary, path)
+
+    @staticmethod
+    def _replace(temporary, path):
+        delays = (0.1, 0.25, 0.5, 1, 2)
+        for attempt in range(len(delays) + 1):
+            try:
+                temporary.replace(path)
+                return
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY) or attempt == len(delays):
+                    raise
+                time.sleep(delays[attempt])
 
     def save(self, session, project, revision):
         validate(project)
         with LOCK:
             old = self.read(session)
             if revision != (old['revision'] if old else 0):
+                if old and old['revision'] == revision + 1 and old['project'] == project:
+                    return old  # The previous save committed but its reply was lost.
                 raise Conflict('Another editor or rerun updated this session. Download your edits before reloading; they have not overwritten the saved tracks.')
             return self.write(session, dict(revision=revision + 1, project=project, output=old.get('output') if old else None))
 

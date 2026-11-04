@@ -230,11 +230,25 @@ function rhythm(actions, boundary, side, contextMs, cycleMs) {
     return {period,omega,quality,center:coefficients[0],amplitude,phase};
 }
 
-function surroundingRhythm(actions, boundary, side, contextMs, cycleMs, bounds) {
+function surroundingRhythm(actions, boundary, side, contextMs, cycleMs, bounds, localOnly=false) {
     const start=Math.max(actions[0].at,bounds[0],side<0?boundary-contextMs:boundary);
     const end=Math.min(actions.at(-1).at,bounds[1],side<0?boundary:boundary+contextMs);
     const duration=Math.max(0,end-start),edge=side<0?end:start;
     if(duration<(cycleMs?200:320))return {duration,reason:'not enough context'};
+    if(localOnly){
+        // Tracking repairs need the rhythm at the occlusion, not a cleaner but
+        // differently paced section a second or more away. Keep strong full
+        // fits; otherwise try shorter windows anchored at this boundary.
+        let best=null;
+        for(const length of [...new Set([duration,...[750,1000,1500,2000,3000,4000].filter(n=>n<duration)])]){
+            const found=rhythm(actions,edge,side,length,cycleMs);
+            if(!found)continue;
+            const candidate={...found,start:side<0?edge-length:edge,end:side<0?edge:edge+length,offset:0};
+            if(found.quality>=.85)return {duration,rhythm:candidate};
+            if(!best||found.quality>best.quality)best=candidate;
+        }
+        return best?{duration,rhythm:best}:{duration,reason:'no consistent local cycle'};
+    }
     const full=rhythm(actions,edge,side,duration,cycleMs);
     let best=full?{...full,start,end,offset:Math.abs(edge-boundary),score:full.quality}:null;
     // A quiet tail or a change of pace can hide a useful rhythm elsewhere in
@@ -273,8 +287,13 @@ export function continuePattern(actions, start, end, options = {}) {
     if(!Array.isArray(bounds)||bounds.length!==2||!bounds.every(Number.isFinite)||bounds[1]<bounds[0])throw new Error('Invalid surrounding motion bounds.');
     // Only the two surrounding windows participate in rhythm estimation.
     const contexts={};
-    if(side!=="after")contexts.before=surroundingRhythm(actions,start,-1,contextMs,cycleMs,bounds);
-    if(side!=="before")contexts.after=surroundingRhythm(actions,end,1,contextMs,cycleMs,bounds);
+    if(side!=="after")contexts.before=surroundingRhythm(actions,start,-1,contextMs,cycleMs,bounds,options.localContext===true);
+    if(side!=="before")contexts.after=surroundingRhythm(actions,end,1,contextMs,cycleMs,bounds,options.localContext===true);
+    // A short fragment near the end can fit the wrong period. Manual repair
+    // can require stronger evidence and continue from the other side instead.
+    for(const context of Object.values(contexts))if(context.rhythm&&context.rhythm.quality<(options.minQuality??.55)){
+        delete context.rhythm;context.reason='no consistent local cycle';
+    }
     let left=contexts.before?.rhythm,right=contexts.after?.rhythm;
     const found=Object.entries(contexts).filter(([,context])=>context.rhythm).map(([side,{rhythm:r}])=>
         `${side} ${(r.period/1000).toFixed(3)} s (${Math.round(r.quality*100)}% rhythm fit; context ${(r.start/1000).toFixed(3)}–${(r.end/1000).toFixed(3)} s)`);
@@ -307,4 +326,120 @@ export function continuePattern(actions, start, end, options = {}) {
     const result=replace(actions,start,end,value,joinMs,Math.min(stepMs,left.period/64,right.period/64),options.protectedTimes,!!options.unbounded);
     return {...result, summary:`Continued ${found.join(" · ")}. Synthesized motion; review the join.`, periods:found,
         context:contexts,quality:Math.min(left.quality,right.quality)};
+}
+
+// Only recorded tracking losses qualify. A flat, observed hold is not a gap.
+export function trackingGaps(times, valid, segments, {bounds, cuts=[], inferred=[]}) {
+    const gaps=[],observed=valid.map((value,i)=>value&&!inferred.some(r=>times[i]>=r.start_ms&&times[i]<r.end_ms));
+    for(let a=0;a<times.length;){
+        if(valid[a]){a++;continue;}
+        let b=a+1;while(b<times.length&&!valid[b]&&segments[b]===segments[a])b++;
+        const left=a-1,right=b;
+        if(left>=0&&segments[left]!==segments[a]||right<times.length&&segments[right]!==segments[a]){a=b;continue;}
+        const start=roundEven(left>=0?times[left]:bounds[0]),end=roundEven(right<times.length?times[right]:bounds[1]);
+        if(start<bounds[0]||end>bounds[1]||end<=start||cuts.some(t=>t>start&&t<end)){a=b;continue;}
+        let first=left,last=right;
+        while(first>=0&&observed[first]&&segments[first]===segments[a])first--;
+        while(last<times.length&&observed[last]&&segments[last]===segments[a])last++;
+        const low=Math.max(bounds[0],left>first?times[first+1]:start,...cuts.filter(t=>t<=start));
+        const high=Math.min(bounds[1],last>right?times[last-1]:end,...cuts.filter(t=>t>=end));
+        gaps.push({start,end,contextBounds:[low,high]});a=b;
+    }
+    return gaps;
+}
+
+export function heldTrackingGaps(actions, gaps, patterns=[]) {
+    return gaps.filter(({start,end})=>{
+        if(patterns.some(p=>p.start<end&&p.end>start))return false;
+        const level=evaluate(actions,start);
+        return actions.every(p=>p.at<=start||p.at>=end||Math.abs(p.pos-level)<=1)
+            &&Math.abs(evaluate(actions,end-1)-level)<=1;
+    });
+}
+
+// A short occlusion can hide a single slow turn before enough full cycles have
+// been observed. Use both measured boundary velocities, with bounded support,
+// fit error and excursion; never borrow the held values inside the gap.
+function localMotionBridge(actions,start,end,bounds){
+    const duration=end-start,available=[start-Math.max(bounds[0],actions[0].at),Math.min(bounds[1],actions.at(-1).at)-end];
+    if(duration>800||Math.min(...available)<Math.max(100,duration/1.5))return null;
+    const sample=(edge,side,width,count)=>Array.from({length:count},(_,i)=>evaluate(actions,edge+side*width*i/(count-1)));
+    const context=[sample(start,-1,Math.min(1500,Math.max(400,2*duration),available[0]),33),
+        sample(end,1,Math.min(1500,Math.max(400,2*duration),available[1]),33)];
+    const excursions=context.map(v=>Math.max(...v)-Math.min(...v)),amplitude=Math.max(...excursions);
+    const y0=evaluate(actions,start),y1=evaluate(actions,end);
+    if(amplitude<4||Math.min(...excursions)<.15*amplitude||Math.abs(y1-y0)>.75*amplitude)return null;
+    const slopes=[],errors=[];
+    for(const [i,edge,side] of [[0,start,-1],[1,end,1]]){
+        const width=Math.min(100,available[i]),values=sample(edge,side,width,9);
+        const matrix=Array.from({length:3},()=>[0,0,0]),rhs=[0,0,0];
+        for(let j=0;j<values.length;j++){
+            const x=side*j/(values.length-1),row=[1,x,x*x];
+            for(let a=0;a<3;a++){rhs[a]+=row[a]*values[j];for(let b=0;b<3;b++)matrix[a][b]+=row[a]*row[b];}
+        }
+        const fit=solve(matrix,rhs);if(!fit)return null;
+        slopes.push(fit[1]/width);
+        errors.push(Math.sqrt(values.reduce((sum,y,j)=>{const x=side*j/(values.length-1);return sum+(y-fit[0]-fit[1]*x-fit[2]*x*x)**2;},0)/values.length)/amplitude);
+    }
+    if(Math.max(...errors)>.025||Math.min(...slopes.map(v=>Math.abs(v*duration)))<1)return null;
+    const [v0,v1]=slopes,monotone=v0*v1>0&&v0*(y1-y0)>0;
+    const a=2*y0-2*y1+duration*(v0+v1),b=-3*y0+3*y1-duration*(2*v0+v1),c=duration*v0;
+    const discriminant=4*b*b-12*a*c;
+    const roots=Math.abs(a)<1e-9?(Math.abs(b)>1e-9?[-c/(2*b)]:[]):discriminant>=0?[(-2*b-Math.sqrt(discriminant))/(6*a),(-2*b+Math.sqrt(discriminant))/(6*a)]:[];
+    const turns=monotone?[]:[...new Set(roots.filter(u=>u>0&&u<1))];if(turns.length>1)return null;
+    const value=u=>(monotone?join:hermite)(y0,y1,v0*duration,v1*duration,u),extrema=[0,...turns,1].map(value);
+    if(Math.min(...extrema)<Math.min(y0,y1)-.5*amplitude||Math.max(...extrema)>Math.max(y0,y1)+.5*amplitude)return null;
+    const count=Math.ceil(duration/10),inside=Array.from({length:count+1},(_,i)=>{
+        const at=roundEven(start+duration*i/count);return {at,pos:roundEven(value((at-start)/duration))};
+    });
+    return {inside,quality:1-Math.max(...errors),model:'local_motion'};
+}
+
+export function repairTrackingGaps(actions, gaps) {
+    let repairedActions=actions;const repaired=[],skipped=[];
+    for(const gap of gaps){
+        const {start,end,contextBounds}=gap;
+        if(end-start>3000){skipped.push({...gap,reason:'Gap exceeds 3 seconds.'});continue;}
+        try{
+            range(actions,start,end);
+            // Always fit the original curve, never another generated repair.
+            let result;
+            try{
+                result=continuePattern(actions,start,end,{contextBounds,contextMs:4000,joinMs:100,unbounded:true,localContext:true});
+                const periods=Object.values(result.context).flatMap(c=>c.rhythm?[c.rhythm.period]:[]);
+                if(end-start>2*Math.min(...periods)){skipped.push({...gap,reason:'Gap exceeds two surrounding cycles.'});continue;}
+            }catch(error){
+                result=localMotionBridge(actions,start,end,contextBounds);
+                if(!result)throw error;
+            }
+            const inside=result.inside.filter(p=>p.at>start&&p.at<end);
+            repairedActions=[...repairedActions.filter(p=>p.at<start),{at:start,pos:evaluate(actions,start)},
+                ...inside,{at:end,pos:evaluate(actions,end)},...repairedActions.filter(p=>p.at>end)];
+            repaired.push({...gap,quality:result.quality,...(result.model?{model:result.model}:{})});
+        }catch(error){skipped.push({...gap,reason:error.message});}
+    }
+    return {actions:repairedActions,repaired,skipped};
+}
+
+// A user-marked glitch need not be a recorded tracking loss. Estimate from
+// outside it, keeping nearby pace and both boundary values; never use the bad
+// points themselves as evidence for their replacement.
+export function repairSelectedMotion(actions,start,end,{contextBounds,unbounded=false}={}) {
+    [start,end]=range(actions,start,end);
+    const bounds=contextBounds??[actions[0].at,actions.at(-1).at];
+    if(start<bounds[0]||end>bounds[1])throw new Error('Select within one uninterrupted section.');
+    if(end-start>3000)throw new Error('Select a short error, up to 3 seconds, with good motion on either side.');
+    let result;
+    try {
+        result=continuePattern(actions,start,end,{contextBounds:bounds,contextMs:4000,joinMs:Math.min(100,(end-start)/6),
+            stepMs:10,unbounded,localContext:true,minQuality:.8});
+    }catch(error){
+        result=localMotionBridge(actions,start,end,bounds);
+        if(!result)throw error;
+    }
+    const inside=result.inside.filter(p=>p.at>start&&p.at<end).map(p=>({...p,pos:roundEven(unbounded?p.pos:clamp(p.pos,0,100))}));
+    const repaired=[...actions.filter(p=>p.at<start),{at:start,pos:roundEven(evaluate(actions,start))},
+        ...inside,{at:end,pos:roundEven(evaluate(actions,end))},...actions.filter(p=>p.at>end)];
+    return {actions:repaired,inside:repaired.filter(p=>p.at>=start&&p.at<=end),
+        name:'Repaired selection',repair:true,summary:'Estimated from nearby motion; selection edges retained.'};
 }

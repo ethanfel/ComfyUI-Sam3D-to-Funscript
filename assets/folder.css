@@ -91,3 +91,7 @@ body:not(.h3-workspace) #status.idle-hint{display:none}
 #foley-voice-library{margin:10px 0}.foley-voice-auth label{flex:1 1 270px;min-width:0}.foley-voice-auth input{flex:1;min-width:0}#foley-voice-choice,#foley-take-voice{overflow-wrap:anywhere}
 
 #foley-voice-picker .foley-field{margin:8px 0}#foley-voice_id{width:100%;min-width:0;white-space:normal}#foley-voice_id option{padding:5px 8px}#foley-voice-audio{max-width:100%;height:36px}#foley-voice-picker .controls{gap:8px}
+#auto-quality-notes{position:relative;margin:0;padding:0;border:0;background:transparent}
+#auto-quality-notes>summary{padding:5px 8px;font-size:12px;font-weight:normal;cursor:pointer;color:#acc4d2}
+#auto-quality-notes[open]{flex:1 1 100%}
+#auto-quality-notes #auto-quality-reason{margin:6px 0;max-height:14rem;overflow:auto;overflow-wrap:anywhere;min-width:0}

@@ -264,11 +264,26 @@ the original video's soundtrack, even if a generated take is currently selected.
 It saves the recognized words, estimated word start/end times, recognition
 confidence, language and phrase windows locally. Extraction runs through the
 ComfyUI queue with [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
-on CPU in int8, without using H3 VRAM. The Python package must be installed in
-ComfyUI's environment. The default Small model is faster; Medium, Large v3 and
+on GPU in FP16 by default, with **CPU · int8** selectable. The device choice is
+remembered and shared with the category speech batch. GPU extraction first offloads
+idle local vLLM and ComfyUI models; Whisper is unloaded before prompt or H3
+generation, including on stop or error. The Python package must be installed in
+ComfyUI's environment. Changing device or GPU batch size reuses existing saved transcripts.
+**GPU batch** defaults to 4, decoding audio windows together in both the initial
+pass and Detailed short-word recovery. Set 1 for sequential decoding or to reduce
+VRAM usage; CPU always uses sequential decoding. [faster-whisper batching](https://github.com/SYSTRAN/faster-whisper#batched-transcription)
+can produce different recognition results, so keep reviewing saved word timings.
+On Linux, CTranslate2's CUDA 12 backend needs cuBLAS 12 and cuDNN 9. If the
+environment only has CUDA 13 PyTorch, install `nvidia-cublas-cu12` alongside it;
+the speech loader finds pip's libraries without changing the launch command.
+See [faster-whisper GPU requirements](https://github.com/SYSTRAN/faster-whisper#gpu). The default Small model is faster; Medium, Large v3 and
 Large v3 Turbo are also selectable. First use may download the selected model's
 weights; the original audio is not sent to a speech service. Repeating the request
-reuses cached timings for the same file, model, language and detection mode.
+reuses saved timings for the same file, model, language and detection mode.
+Transcripts are stored in a local SQLite database outside temporary output
+caches. **Folder workspace → Categories → Extract missing speech** prepares a
+whole library incrementally; Foley reads those same records. See
+[Category manager](category-manager.md) for storage and resume behavior.
 
 **Detailed · recover short words** is the default detection mode. After the first
 pass, it checks overlapping four-second windows with transcript gaps without the
@@ -277,8 +292,8 @@ The recovery pass keeps existing words, rejects low-confidence or partial-edge
 words, and merges overlapping detections on the original timeline. Review the
 added words: model confidence is not a guarantee of correctness. It takes longer
 than **Standard · faster**, which uses the original single pass. The choice is
-saved with the folder's Foley settings. Older extraction caches are bypassed once
-after this update; click **Extract original speech** again to refresh a transcript.
+saved with the folder's Foley settings. Changing extraction settings and clicking
+**Extract original speech** creates or reuses a result for those settings.
 Extraction does not replace your adopted dialogue edits; choose **Use these timings**
 when you are ready to use the new result.
 
@@ -309,7 +324,7 @@ receive local cue offsets and instructions to omit dialogue outside their window
 whole-clip generation remains preferable for continuous speech.
 
 Silent videos and non-verbal audio can return no words. Original transcripts and
-word timings remain in the local workspace/cache and are not added to the public
+word timings remain in the local speech database and are not added to the public
 audio catalog. Exported takes keep the resulting generation prompt as before.
 
 ## Extra categories for a soundtrack

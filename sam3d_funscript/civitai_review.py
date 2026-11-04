@@ -13,13 +13,16 @@ from .editor import LOCK as EDITOR_LOCK
 from .reference import atomic_json, source_info
 from .video import fingerprint
 from .folder_recovery import remember, recovery_directory
+from .timeline import GEOMETRY
 
 STAGING = '.s3f-civitai-review'
+NUMERIC_ARRAYS = {*GEOMETRY, 'valid', 'raw', 'processed', 'orientation_hints', 'anchor_indices', 'actions'}
 
 
 def replace_source(value, old, new, old_id, new_id):
     if isinstance(value,dict):
-        return {k:replace_source(v,old,new,old_id,new_id) for k,v in value.items()}
+        # Typed pose arrays and curve actions cannot contain source paths.
+        return {k:v if k in NUMERIC_ARRAYS and isinstance(v,list) else replace_source(v,old,new,old_id,new_id) for k,v in value.items()}
     if isinstance(value,list):return [replace_source(v,old,new,old_id,new_id) for v in value]
     if isinstance(value,str):
         if value==old:return new
@@ -63,13 +66,13 @@ class CivitaiReview:
             path.unlink()
             for backup in journal.get('state_backups', {}).values():Path(backup).unlink(missing_ok=True)
 
-    def approve(self,folder,clip,category,revision,replace=False,expected=None):
+    def approve(self,folder,clip,category,revision,replace=False,expected=None,*,compact=False):
         from .civitai_library import category_name
         with LOCK,PLAN_LOCK,EDITOR_LOCK:
             self.recover(folder)
             entry,video=self.folders.entry(folder,clip)
             if not entry.get('civitai_temporary'):
-                return self.folders.approve(folder,clip,revision,replace,expected)
+                return self.folders.approve(folder,clip,revision,replace,expected,compact=compact)
             category=category_name(category)
             state=self.folders.read(folder);root=Path(state['root']).resolve();destination=root/category
             if not destination.resolve().is_relative_to(root):raise ValueError('The category points outside the library.')
@@ -79,11 +82,11 @@ class CivitaiReview:
             from .core import SUFFIXES
             targets=[target,*[target.with_name(target.stem+s+'.funscript') for s in SUFFIXES.values()]]
             if any(p.exists() or p.is_symlink() for p in targets):raise PlanConflict('This category already has a matching video or script. Choose another category.')
-            result=self.folders.approve(folder,clip,revision,replace,expected)
-            result.update(self._relocate(folder,entry,video,target,category,list(map(Path,result['files'])),approved=True))
+            result=self.folders.approve(folder,clip,revision,replace,expected,compact=True)
+            result.update(self._relocate(folder,entry,video,target,category,list(map(Path,result['files'])),approved=True,compact=compact))
             return result
 
-    def _relocate(self,folder,entry,video,target,category,scripts,*,approved=False):
+    def _relocate(self,folder,entry,video,target,category,scripts,*,approved=False,compact=False):
         """Caller holds the stores' locks; move bytes without changing review decisions."""
         state=self.folders.read(folder);root=Path(state['root']).resolve()
         clip=entry['id'];destination=target.parent
@@ -115,16 +118,14 @@ class CivitaiReview:
             raise
         try:
             for source,dest in zip(old_files,new_files):
-                # Re-categorizing large local videos should not copy their bytes
-                # on filesystems that support links. The journal removes the old
-                # name only after commit; unsupported/cross-device links use copy.
-                if not approved:
-                    try:os.link(source,dest)
-                    except FileExistsError:raise
-                    except OSError:pass
-                    else:
-                        journal['new_files'].append(str(dest));atomic_json(path,journal)
-                        continue
+                # The journal removes the old name only after commit. Approval
+                # and category moves can both avoid copying unchanged bytes.
+                try:os.link(source,dest)
+                except FileExistsError:raise
+                except OSError:pass
+                else:
+                    journal['new_files'].append(str(dest));atomic_json(path,journal)
+                    continue
                 # Exclusive creation also works when an Unraid share spans disks.
                 with source.open('rb') as inp,dest.open('xb') as out:
                     journal['new_files'].append(str(dest));atomic_json(path,journal)
@@ -153,7 +154,7 @@ class CivitaiReview:
         self.recover(folder)
         try:video.parent.rmdir()
         except OSError:pass
-        return dict(files=list(map(str,new_files[1:])),listing=self.folders.scan(folder),
+        return dict(files=list(map(str,new_files[1:])),listing=self.folders.clip_listing(folder,clip) if compact else self.folders.scan(folder),
                     script_versions=self.folders.script_versions(target),relocated=True)
 
     @staticmethod

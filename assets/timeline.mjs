@@ -5,6 +5,12 @@ const sourceFields = ["metadata", "config", "scripts", "metrics", "warnings", "v
 const contexts = new WeakMap();
 const copy = value => structuredClone(value);
 
+export function audioSyncRegions(project) {
+    const context=project?.metadata?.processing_timeline;
+    return (context?.audio_sync_regions??context?.plan?.tracking??[])
+        .filter(r=>r.audio_sync&&r.enabled!==false&&Number.isFinite(r.start_ms)&&r.end_ms>r.start_ms);
+}
+
 export function initializeTimeline(project) {
     if (!project.timeline) {
         const data = Object.fromEntries(sourceFields.filter(key => key in project).map(key => [key, project[key]]));
@@ -310,12 +316,29 @@ export function sceneCutTimes(project) {
 // Existing knots on each side are pinned when a boundary falls between them;
 // no rounded boundary sample is inserted into an authored curve.
 export function reductionBoundaries(project, track, axis, extraCuts=[]) {
+    return curveBoundaries(project,track,axis,extraCuts,false);
+}
+
+// Cleanup follows the edited signal through repaired losses. Pinning those
+// joins to the old baseline would pull each repaired stroke back down/up.
+// Reduction still retains their knots, and the original loss shading remains.
+export function normalizationBoundaries(project, track, axis, extraCuts=[]) {
+    return curveBoundaries(project,track,axis,extraCuts,true);
+}
+
+function curveBoundaries(project, track, axis, extraCuts, continuousRepairs) {
     const data=track?trackProject(project,track):project,target=track||project.timeline.main[axis];
+    const repairs=continuousRepairs?(target.patterns||[]).filter(p=>['Repaired tracking gap','Repaired selection'].includes(p.name)):[];
     const times=[...sceneCutTimes(project),...extraCuts,...(track?trackCoverage(project,track):[0,project.metadata.duration_ms])];
     for(const r of target.regions||[])times.push(r.start,r.end,r.start+(r.blend_ms||0),r.end-(r.blend_ms||0));
-    for(const p of target.patterns||[])times.push(p.start-1,p.start,p.end,p.end+1);
+    for(const p of target.patterns||[])if(!repairs.includes(p))times.push(p.start-1,p.start,p.end,p.end+1);
     const region=data.metadata.processing_region;if(region)times.push(region.start_ms,region.end_ms);
-    for(let i=1;i<data.times_ms.length;i++)if(data.segments[i]!==data.segments[i-1]||data.valid[i]!==data.valid[i-1]||data.times_ms[i]-data.times_ms[i-1]>data.config.max_gap_ms)times.push(data.times_ms[i-1],data.times_ms[i]);
+    for(let i=1;i<data.times_ms.length;i++) {
+        const before=data.times_ms[i-1],after=data.times_ms[i];
+        const repaired=repairs.some(p=>roundEven(before)>=p.start&&roundEven(after)<=p.end);
+        if(data.segments[i]!==data.segments[i-1]||after-before>data.config.max_gap_ms||
+                (data.valid[i]!==data.valid[i-1]&&!repaired))times.push(before,after);
+    }
     return [...new Set(times.filter(Number.isFinite))];
 }
 

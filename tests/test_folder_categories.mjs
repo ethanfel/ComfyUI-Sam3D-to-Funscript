@@ -15,4 +15,10 @@ assert.equal(categoryPlayback(entry,['Sounds']).playback_foley,'default','Prefer
 assert.equal(categoryPlayback(entry,['Sounds/Quiet','Weather']).id,entry.id,'No duplicate clip or timeline');
 assert.equal(entry.foley,'default','Browsing must not change the stored selection');
 assert.equal(entry.playback_foley,undefined);
+const labelled={...entry,category_paths:['Dialogue/Greetings']};
+assert.ok(categoryChoices([labelled]).includes('Dialogue'));
+assert.ok(matchesCategory(labelled,'Dialogue'));
+assert.ok(!matchesCategory(labelled,'Dialog'));
+assert.equal(categoryPlayback(labelled,['Dialogue']),labelled,'Category labels use the clip default');
+assert.equal(categoryPlayback(labelled,['Weather']).playback_foley,'rain','Foley classifications keep their own soundtrack');
 console.log('PASS Foley category filtering, shared identity and independent default soundtrack');

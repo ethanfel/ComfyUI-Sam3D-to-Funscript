@@ -327,6 +327,7 @@ export function audioLane({$,context,change,copyToMain,selectRange,seek,render,w
         catalogue(c);
     }
     function draw(){
+        if($('beatBody')?.hidden)return;
         const c=context();controls(c);const ratio=devicePixelRatio||1,w=canvas.clientWidth,h=210;
         if(!w)return;if(canvas.width!==Math.round(w*ratio)||canvas.height!==h*ratio){canvas.width=Math.round(w*ratio);canvas.height=h*ratio;layer=null;}
         const ctx=canvas.getContext('2d'),[start,end]=c.bounds,x=t=>42+(t-start)/(end-start)*(w-54),y=v=>174-v*1.1;

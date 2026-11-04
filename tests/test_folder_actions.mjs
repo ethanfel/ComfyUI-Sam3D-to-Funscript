@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 const origin='http://localhost',folder='f'.repeat(32),replies=[],handlers=new Map(),jobs=new Map();
 const node={id:9,type:'S3F_FolderTimeline',properties:{s3f_folder:folder,s3f_folder_entry:{id:'old'}},widgets:[{name:'folder_path',value:'/neutral'}],s3fTimelineStatus:{},setDirtyCanvas(){}};
-const win={postMessage:value=>replies.push(value),s3fFolderCurrent(){}};
+const win={postMessage:value=>replies.push(value),s3fFolderCurrent(){},addEventListener(){}};
 const app={graph:{getNodeById:()=>node,change(){}}};
-let stalled=null,stallFlush=false,entered,posts=0,flushes=0,categoryResult=null,approvalResult=null;const calls=[];
+let stalled=null,stallFlush=false,entered,posts=0,flushes=0,categoryResult=null,approvalResult=null;
+let openResult=null,openError=null,editorUpdates=0;const calls=[],refreshedClips=[];
 const api={apiURL:path=>path,addEventListener(){},fetchApi:async(path,options)=>{
     calls.push({path,body:options.body&&JSON.parse(options.body)});
     assert.ok(options.signal,'Every bridge HTTP request needs a deadline');
@@ -13,15 +14,23 @@ const api={apiURL:path=>path,addEventListener(){},fetchApi:async(path,options)=>
         entered?.();
         await new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
     }
+    if(path.endsWith('/open')&&openError)throw new Error(openError);
     const value=path.endsWith('/approve')||path.endsWith('/civitai_approve')?approvalResult:path.endsWith('/civitai_category')?categoryResult:path==='/queue'?{queue_running:[],queue_pending:[]}:
-        path.includes('?clip=')?{entries:[{id:'old',processing:false}]}:{id:'new',name:'next.mp4'};
+        path.includes('?clip=')?{entries:[{id:'old',processing:false}]}:path.endsWith('/open')&&openResult?openResult:{id:'new',name:'next.mp4'};
     if(options.method==='POST')posts++;
-    return {ok:true,json:async()=>value};
+    return {ok:true,json:async()=>structuredClone(value)};
 }};
-const deps={app,api,queueReferenceTracking(){},flushWorkspaceNode:async(owner,{signal})=>{flushes++;assert.ok(signal);if(stallFlush){entered?.();await new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}},workspaceEditor(){return {s3fEditorRevision:()=>7}},releaseWorkspaceNode(){},refreshWorkspaces:async()=>{},
-    window:{addEventListener:(name,handler)=>handlers.set(name,handler)},location:{origin},AbortSignal:{timeout:()=>AbortSignal.timeout(50),any:signals=>AbortSignal.any(signals)}};
+const deps={app,api,queueReferenceTracking(){},flushWorkspaceNode:async(owner,{signal})=>{flushes++;assert.ok(signal);if(stallFlush){entered?.();await new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}},workspaceEditor(){return {s3fEditorRevision:()=>7,s3fUpdate:async()=>{editorUpdates++;}}},releaseWorkspaceNode(){},refreshWorkspaces:async()=>{refreshedClips.push(node.properties.s3f_folder_entry?.id);},
+    window:{addEventListener:(name,handler)=>handlers.set(name,handler)},document:{hasFocus:()=>false},setInterval:()=>0,location:{origin},AbortSignal:{timeout:()=>AbortSignal.timeout(50),any:signals=>AbortSignal.any(signals)}};
 const source=fs.readFileSync(new URL('../web/folder.mjs',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
-const {attachFolder,setupFolder,updateFolderNode}=new Function(...Object.keys(deps),source+'\nreturn {attachFolder,setupFolder,updateFolderNode};')(...Object.values(deps));
+const {attachFolder,setupFolder,updateFolderNode,civitaiNodeContext}=new Function(...Object.keys(deps),source+'\nreturn {attachFolder,setupFolder,updateFolderNode,civitaiNodeContext};')(...Object.values(deps));
+const other={...node,id:10,properties:{s3f_folder:'e'.repeat(32)},widgets:[{name:'folder_path',value:'/other'}]};
+assert.equal(civitaiNodeContext({_nodes:[node]},[],null).preferred,'9');
+assert.equal(civitaiNodeContext({_nodes:[node,other]},[],null).preferred,null);
+assert.equal(civitaiNodeContext({_nodes:[node,other]},[other],'9').preferred,'10');
+assert.equal(civitaiNodeContext({_nodes:[node,other]},[],'9').preferred,'9');
+assert.deepEqual(civitaiNodeContext({_nodes:[{...other,id:9}, {...node,type:'S3F_H3ProjectTimeline'}, {...node,id:11,mode:4}]},[],'9').nodes.map(row=>row.folder),['e'.repeat(32)]);
+assert.deepEqual(civitaiNodeContext({_nodes:[]},[],'9').nodes,[],'Switching workflows cannot retain an old folder node');
 setupFolder(jobs);attachFolder(node,win);
 let sequence=0;
 const send=(action,extra={})=>handlers.get('message')({origin,source:win,data:{type:'s3f-folder-action',folder,node:9,request:String(++sequence),action,clip:'new',...extra}});
@@ -30,7 +39,9 @@ const keepAlive=setInterval(()=>{},1000);
 try{
     for(const path of ['/queue','?clip=old','/open']){
         node.properties.s3f_folder_entry={id:'old'};stalled=path;
+        const guardStart=calls.length;
         const ready=new Promise(resolve=>{entered=resolve}),pending=send('open');await ready;
+        if(path==='/queue')assert.ok(calls.slice(guardStart).some(call=>call.path.endsWith('?clip=old')),'Independent queue and clip checks start together');
         await send('open');assert.match(replies.at(-1).error,/Waiting for open/);
         const before=posts;await pending;assert.match(replies.at(-1).error,/timed out.*navigation is unlocked/);
         assert.equal(posts,before,'An uncertain request is never retried automatically');
@@ -47,6 +58,14 @@ try{
     assert.equal(flushes,saves,'Metadata updates do not save or alter curves');
     assert.deepEqual(calls.at(-1).body.clip_ids,ids);assert.equal(calls.at(-1).body.audio_sync,true);
     jobs.delete(node);
+    // Version ratings alter saved-version metadata, not the active Main curve.
+    jobs.set(node,{});stallFlush=true;
+    const ratingCalls=calls.length,ratingFlushes=flushes;
+    await send('rate_version',{version:'v0',name:'Reviewed',quality:4,note:'Keep'});
+    assert.equal(replies.at(-1).error,undefined);
+    assert.equal(calls.length-ratingCalls,1,'Rating requires only its metadata request');
+    assert.equal(flushes,ratingFlushes,'Rating must not wait on an unrelated dirty editor');
+    jobs.delete(node);stallFlush=false;
     // Per-clip labels are independent of editor saves and cannot own the action lock.
     stallFlush=true;const metadataStart=calls.length,metadataFlushes=flushes;
     await send('review',{quality:4,note:'Review later',tags:['example'],intensity:3,intensity_mode:'manual'});
@@ -89,6 +108,29 @@ try{
     node.properties.s3f_folder_entry={...entry};
     await send('civitai_approve',{replace:true,expected,category:'Example'});
     assert.equal(replies.at(-1).error,undefined);assert.deepEqual(calls.at(-1).body.expected,expected);
+    // Approve & Next flushes once and never refreshes the just-approved clip,
+    // including when approval moves its video to a different folder.
+    for(const action of ['approve','civitai_approve']){
+        updateFolderNode(node,folder,{...entry,script_versions:expected});
+        approvalResult={listing:{entries:[entry]},script_versions:{'neutral.funscript':'next version'},relocated:true};
+        openResult={id:'next',name:'next.mp4',timeline:'next-plan',editor_session:'next-editor'};
+        const saveCount=flushes,refreshCount=refreshedClips.length,updateCount=editorUpdates,callCount=calls.length;
+        await send(action,{advance_to:'next',replace:true});
+        assert.equal(replies.at(-1).error,undefined);
+        assert.equal(replies.at(-1).result.opened.id,'next');
+        assert.equal(flushes,saveCount+1,'Approval and navigation share the same editor flush');
+        assert.deepEqual(refreshedClips.slice(refreshCount),['next'],'Refresh directly into the next clip');
+        assert.equal(editorUpdates,updateCount,'Do not reload the relocated clip on the way out');
+        assert.deepEqual(calls.slice(callCount).filter(c=>c.body).map(c=>c.path.split('/').at(-1)),[action,'open']);
+    }
+    updateFolderNode(node,folder,{...entry,script_versions:expected});
+    openError='Next clip is unavailable';const failedRefresh=refreshedClips.length;
+    await send('approve',{advance_to:'next',replace:true});
+    assert.equal(replies.at(-1).error,undefined,'A navigation failure must not report a successful approval as failed');
+    assert.match(replies.at(-1).result.advance_error,/Next clip is unavailable/);
+    assert.equal(replies.at(-1).result.opened,undefined);
+    assert.deepEqual(refreshedClips.slice(failedRefresh),['new'],'Stay on the saved clip if opening the next one fails');
+    openError=null;openResult=null;
     // A fresh open with no sidecars or another editor must not inherit old hashes.
     updateFolderNode(node,folder,{...entry,script_versions:{}});
     assert.deepEqual(node.properties.s3f_folder_entry.script_versions,{});

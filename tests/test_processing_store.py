@@ -26,6 +26,28 @@ class ProcessingStoreTests(unittest.TestCase):
         restored = self.store.prepare(self.session, self.info, {"revision": 1, "plan": self.state["plan"]})
         self.assertEqual(restored["plan"]["tracking"][0]["anchor"], "mouth")
 
+    def test_segment_audio_sync_survives_reload_without_invalidating_motion(self):
+        finished = self.store.finish(self.session, 1, {'regions': []}, Path(self.tmp.name)/'project.json')
+        plan = deepcopy(finished['plan'])
+        plan['tracking'][0]['audio_sync'] = True
+        plan['selected_ids'] = [plan['tracking'][0]['id']]
+        saved = self.store.save(self.session, 1, plan)
+        self.assertTrue(saved['result_current'])
+        self.assertEqual(saved['report'], finished['report'])
+        restored = ProcessingStore(self.tmp.name).prepare(self.session, self.info)
+        self.assertTrue(restored['plan']['tracking'][0]['audio_sync'])
+        self.assertEqual(restored['revision'], 2)
+        plan = deepcopy(saved['plan']); plan['tracking'][0]['audio_sync'] = False
+        unmarked = self.store.save(self.session, 2, plan)
+        self.assertFalse(unmarked['plan']['tracking'][0].get('audio_sync', False))
+        self.assertTrue(unmarked['result_current'])
+        # Combining a review flag with a real tracking change must still invalidate it.
+        plan['tracking'][0].update(audio_sync=True, anchor='mouth')
+        changed = self.store.save(self.session, 3, plan)
+        self.assertFalse(changed['result_current'])
+        plan['tracking'][0]['audio_sync'] = False
+        self.assertFalse(self.store.save(self.session, 4, plan)['result_current'])
+
     def test_blank_plan_starts_new_session_and_restores_saved_edits_without_resetting(self):
         for raw in ('', ' \n\t ', '{}'):
             with self.subTest(raw=raw):

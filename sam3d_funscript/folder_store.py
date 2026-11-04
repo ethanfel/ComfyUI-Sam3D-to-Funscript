@@ -162,7 +162,7 @@ class FolderStore:
             if page_excluded or panel_excluded or video_excluded: status = 'ignored'
             extra['h3'] = {**metadata, 'page_excluded': page_excluded, 'panel_excluded': panel_excluded, 'video_excluded': video_excluded}
         return dict(**extra, **tag_fields(decision), id=clip, name=name, status=status, note=decision.get('note', ''), quality=decision.get('quality', 0),
-            auto_quality=decision.get('auto_quality'), foley=foley, foley_categories=foley_categories,
+            auto_quality=decision.get('auto_quality'), foley=foley, foley_categories=foley_categories, category_paths=decision.get('category_paths', []),
             review_pool=review_pool(decision,status,timeline in ACTIVE,set_aside),
             auto_tags=decision.get('auto_tags'),auto_tags_error=decision.get('auto_tags_error'),
             audio_sync=decision.get('audio_sync') is True, intensity=decision.get('intensity', 0),
@@ -210,7 +210,8 @@ class FolderStore:
             raise PlanConflict('This video moved or changed. Refresh the folder before continuing.')
         with LOCK:
             state = self.read(folder)
-            name = ENTRY_NAMES.get(self._entry_key(state), {}).get(clip)
+            # Managed clip IDs survive moves; their saved name is authoritative.
+            name = state.get('civitai', {}).get(clip, {}).get('name') or ENTRY_NAMES.get(self._entry_key(state), {}).get(clip)
             if name is not None:
                 path = Path(state['root']) / name
                 entry = self._entry(state, path)
@@ -224,6 +225,28 @@ class FolderStore:
     def clip_listing(self, folder, clip):
         """Fresh status for one known clip, without walking the library."""
         return dict(folder=folder, partial=True, entries=[self.entry(folder, clip)[0]])
+
+    def poll(self, folder, token=None, *, refresh=False):
+        """Skip idle browser scans; mutations and active jobs invalidate immediately.
+
+        External filesystem changes are discovered on the next minute's poll,
+        or immediately via Refresh. Actions always use fresh entry/file checks.
+        """
+        with LOCK:
+            path = self.path(folder)
+            try:
+                stat = path.stat()
+                signature = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            except FileNotFoundError:
+                signature = None
+            current = identity([folder, signature, sorted(ACTIVE), sorted(BATCH_RUNNING), int(time.monotonic() // 60)])
+            if signature is not None and token == current and not refresh:
+                return None
+            # Stamp before scanning: a concurrent external update must cause
+            # another poll, never make stale data appear current.
+            result = self.scan(folder, refresh=refresh)
+            result['poll_token'] = current
+            return result
 
     def choose(self, folder, name='', *, skip_done=False):
         listing = self.scan(folder)
@@ -364,7 +387,7 @@ class FolderStore:
         entry, _ = self.entry(folder, clip)
         return self._review_analysis(entry)['issues']
 
-    def _review_analysis(self, entry):
+    def _review_analysis(self, entry, *, editor=None, plan=None):
         from .intensity import estimate_intensity
         def stamp(path):
             try:
@@ -379,8 +402,8 @@ class FolderStore:
             key = (str(path.absolute()), stamp(path),
                    stamp(self.plans.directory(entry['timeline']) / 'timeline.json'), bool(entry.get('h3', {}).get('loop')))
             if key not in REVIEW_ANALYSIS:
-                editor = self.editors.read(entry['editor_session'])
-                plan = self.plans.read(entry['timeline']) or {}
+                if editor is None: editor = self.editors.read(entry['editor_session'])
+                if plan is None: plan = self.plans.read(entry['timeline']) or {}
                 project = editor['project'] if editor else None
                 issues = review_issues(project, plan)
                 if entry.get('h3', {}).get('loop') and editor and plan:
@@ -721,7 +744,7 @@ class FolderStore:
                 decision=state['decisions'][clip]
                 if decision.get('intensity_mode', 'manual' if decision.get('intensity') else 'auto') == 'auto':
                     decision['intensity_mode'] = 'auto'
-                    decision['intensity'] = self.intensity_estimate(folder, clip)['level']
+                    decision['intensity'] = self._review_analysis(entry,editor=editor,plan=plan or {})['intensity']['level']
                 self.save_version(folder,clip,'Approved '+datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M'),
                     quality=decision.get('quality',0),note=decision.get('note',''),project=project)
                 self.write(state)
@@ -747,7 +770,7 @@ class FolderStore:
                    and (clip_ids is not None or e.get('h3', {}).get('main', True))
                    and e.get('h3', {}).get('render_mode') != 'still'
                    and not e.get('h3', {}).get('selection_error')
-                   and (not prefix or e['name'].startswith(prefix + '/') or any(p == prefix or p.startswith(prefix + '/')
+                   and (not prefix or e['name'].startswith(prefix + '/') or any(p == prefix or p.startswith(prefix + '/') for p in e.get('category_paths', [])) or any(p == prefix or p.startswith(prefix + '/')
                        for take in e.get('foley_categories', []) for p in take['category_paths'])) and (reprocess or e.get('batch_result') != 'ready')
                    and (not retry_failed or e.get('batch_result')=='error')]
 

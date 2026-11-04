@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {originalPixel,previewShift,previewMediaTime,previewTimelineTime} from "../assets/video-preview.mjs";
+import {originalPixel,previewShift,previewMediaTime,previewTimelineTime,linkedPlayhead,handoffPlayhead,restoreFramePlayhead} from "../assets/video-preview.mjs";
 const mapping={times_ms:[0,40,110,150],shift_xy:[[0,0],[15,-8],[-5,10],[0,0]],padding_xy:[24,18],source_offset_ms:1250};
 for(const [i,time] of mapping.times_ms.entries()){
     const original=[100+i,75-i],shift=mapping.shift_xy[i];
@@ -66,3 +66,30 @@ for(const m of rotated.transform_xy)for(const corner of [[0,0],[120,0],[0,80],[1
 }
 assert.equal(timelineRenderCurrent(render,{...region,reference:{...region.reference,transform_mode:'similarity'}}),false);
 console.log('Similarity preview: rotated/scaled overlays, manual centers and full-canvas bounds passed');
+
+// Share the source clock, retain a handoff through loading, isolate other clips.
+const origin={path:'/clips/a.mp4',size:25,mtime_ns:42};
+const position={source:origin,time_ms:1450,timeline:'timeline-a',editor:'editor-a'};
+let current=null,received=[];
+const destination={},restore=linkedPlayhead({read:()=>current,seek:ms=>received.push(ms)},destination);
+const from={contentWindow:{s3fGetPlayhead:()=>position}},to={contentWindow:{}};
+handoffPlayhead(from,to);
+assert.deepEqual(to.s3fPendingPlayhead,position);
+to.contentWindow=destination;restoreFramePlayhead(to);
+assert.equal(to.s3fPendingPlayhead,undefined);
+assert.deepEqual(received,[]);
+assert.deepEqual(destination.s3fGetPlayhead(),position);
+current={...position,time_ms:0};restore();
+assert.deepEqual(received,[1450]);restore();assert.deepEqual(received,[1450]);
+for(const change of [{source:{...origin,path:'/clips/b.mp4'}},{source:{...origin,size:26}},
+    {source:{...origin,mtime_ns:43}},{editor:'editor-b'},{timeline:'timeline-b'},
+    {editor:null,timeline:null},{time_ms:NaN},{time_ms:Infinity}]){
+    destination.s3fSetPlayhead({...position,...change});
+    assert.deepEqual(received,[1450]);
+}
+// Late project loads cannot apply a pending position from a different video.
+current=null;destination.s3fSetPlayhead(position);current={...position,source:{path:'/clips/b.mp4'}};restore();
+assert.deepEqual(received,[1450]);
+current={...position,editor:null};destination.s3fSetPlayhead(position);
+assert.deepEqual(received,[1450,1450]);
+console.log('Player handoff: loading, source/session isolation and invalid times passed');

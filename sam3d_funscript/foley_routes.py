@@ -7,8 +7,10 @@ from .processing_store import PlanConflict
 
 
 async def submit(server, folder, clip, job):
-    import execution
     graph = {'foley':{'class_type':'S3F_FoleyGenerate','inputs':{'folder':folder,'clip':clip,'request_id':job['id']}}}
+    if hasattr(server, "submit_graph"):
+        return await server.submit_graph(graph, job["prompt_id"])
+    import execution
     data = server.trigger_on_prompt({'prompt':graph,'prompt_id':job['prompt_id']})
     graph = data['prompt']; server.node_replace_manager.apply_replacements(graph)
     valid = await execution.validate_prompt(job['prompt_id'],graph,None)
@@ -72,7 +74,7 @@ def register(server, store_factory):
                 if operation == 'status':
                     result = await asyncio.to_thread(foley.reconcile,folder,clip,active())
                     if body.get('models', True):
-                        result['capabilities'] = capabilities()
+                        result['capabilities'] = (await server.capabilities())['foley'] if hasattr(server, 'capabilities') else capabilities()
                         result['voice_library'] = await asyncio.to_thread(foley.voice_library().status)
                 elif operation == 'save': result = await asyncio.to_thread(foley.save,folder,clip,body)
                 elif operation in ('profile_save','profile_default','profile_delete'):
@@ -83,13 +85,14 @@ def register(server, store_factory):
                 elif operation == 'stop':
                     result = await asyncio.to_thread(foley.stop,folder,clip)
                     job = result['job']
+                    if hasattr(server, 'cancel_prompt'): server.cancel_prompt(job.get('prompt_id'))
                     if job.get('state') == 'queued':
                         server.prompt_queue.delete_queue_item(lambda item:item[1]==job['prompt_id'])
                         await asyncio.to_thread(foley.update,folder,clip,job['id'],state='stopped',progress='Stopped. Your prompt and takes are kept.')
                         result = await asyncio.to_thread(foley.read,folder,clip)
                 elif operation in ('prompt','generate','transcribe','auto','retry'):
                     value = await asyncio.to_thread(foley.reconcile,folder,clip,active())
-                    if operation in ('generate','auto') or operation=='retry' and value['job'].get('kind') in ('generate','auto'): validate_models(value['settings'] if operation!='retry' else value['job']['settings'])
+                    if not hasattr(server, 'submit_graph') and (operation in ('generate','auto') or operation=='retry' and value['job'].get('kind') in ('generate','auto')): validate_models(value['settings'] if operation!='retry' else value['job']['settings'])
                     job = await asyncio.to_thread(foley.retry,folder,clip) if operation=='retry' else await asyncio.to_thread(foley.prepare,folder,clip,operation,body.get('request_id'),**({'profile_id':body.get('profile_id')} if operation=='auto' else {}))
                     if job['state']=='queued' and job['prompt_id'] not in active():
                         try: await submit(server,folder,clip,job)

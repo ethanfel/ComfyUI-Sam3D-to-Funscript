@@ -3,3 +3,5 @@ __pycache__/
 .pytest_cache/
 development/
 node_modules/
+
+motion-worker.json

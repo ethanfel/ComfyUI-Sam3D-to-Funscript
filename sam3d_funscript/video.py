@@ -12,6 +12,7 @@ import av
 import numpy as np
 
 from .core import PoseSequence
+from .source_identity import source_mtime_ns
 from .masks import MaskVideoReader, timestamp_seconds
 from .mouth import mouth_corners, mouth_regressor
 from .inference import predict_rgb
@@ -70,7 +71,7 @@ def predict_frame(info, at_ms, model_file, rois, *, use_cache=True, mask_video_r
 def fingerprint(path):
     path = Path(path).resolve(strict=True)
     stat = path.stat()
-    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": source_mtime_ns(stat)}
 
 
 def video_input_range(video, start_seconds=0.0, duration_seconds=0.0):

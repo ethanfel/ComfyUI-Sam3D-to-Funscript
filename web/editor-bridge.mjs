@@ -18,7 +18,7 @@ export function prepareEditorSessions(sessions) {
         // Editors acknowledge receipt immediately, then acknowledge the completed
         // save. The discovery interval also permits a session with no open views.
         const discovery=setTimeout(()=>{discovering=false;check();},250);
-        const timeout=setTimeout(()=>finish(new Error("Motion Studio did not finish saving. Check its tab before running again.")),15000);
+        const timeout=setTimeout(()=>finish(new Error("Motion Studio did not finish saving. Check its tab before running again.")),125000);
         channel.onmessage=({data})=>{
             if(data?.request!==request)return;
             if(data.type==="preparing")pending.add(data.editor);

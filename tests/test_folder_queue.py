@@ -21,6 +21,16 @@ class FolderQueueTests(unittest.TestCase):
         queue.change(self.folder,'add',{'items':[{'id':str(i),'category':'Dance'} for i in ids]})
         return queue
 
+    def test_processing_method_is_remembered_and_can_change_between_active_clips(self):
+        queue=self.queue([1001,1002]);before=queue.read(self.folder)
+        result=queue.change(self.folder,'method',{'method':'cotracker'})
+        self.assertEqual(result['items'],before['items']);self.assertEqual(result['automatic_method'],'cotracker')
+        started=queue.start(self.folder)
+        result=FolderQueue(self.library.root).change(self.folder,'method',{'method':'sam3d'})
+        self.assertEqual(result['ticket'],started['ticket']);self.assertEqual(result['stage'],'queued')
+        self.assertEqual(result['automatic_method'],'sam3d')
+        with self.assertRaises(ValueError):queue.change(self.folder,'method',{'method':'unknown'})
+
     def network(self):
         def fetch(url,token):
             identifier=int(parse_qs(urlsplit(url).query)['imageId'][0])
@@ -31,6 +41,87 @@ class FolderQueueTests(unittest.TestCase):
         for mock in mocks:self.addCleanup(mock.stop)
         return result
 
+    def draft(self, identifier):
+        self.local(f'Neutral_civitai_{identifier}_original.mp4')
+        entry = self.library.catalogue(self.folder)['items'][str(identifier)][0]
+        self.folders.open(self.folder, entry['id'])
+        plan = self.folders.plans.read(entry['timeline'])
+        plan['editor_only'] = False
+        plan['plan']['tracking'][0]['automatic'] = dict(version=1, suggest=True, people=[], review=[])
+        self.folders.plans.write(plan)
+        state = self.folders.read(self.folder)
+        state['decisions'].setdefault(entry['id'], {})['batch_result'] = 'ready'
+        self.folders.write(state)
+        return entry
+
+    def test_include_drafts_and_pending_share_one_resumable_queue(self):
+        first = self.draft(1); second = self.draft(2)
+        self.network(); queue = self.queue([1, 3])
+        queue.change(self.folder, 'method', {'method':'cotracker'})
+        included = queue.change(self.folder, 'include_drafts', {})
+        self.assertEqual(included['drafts_added'], 2)
+        self.assertEqual({i['id'] for i in included['items']}, {'1','2','3'})
+        self.assertTrue(all(i['state']=='waiting' for i in included['items']))
+        self.assertEqual(queue.change(self.folder, 'include_drafts', {})['drafts_added'], 0)
+        calls = []
+        def process(entry):
+            calls.append((entry['id'], entry.get('_queue_task')))
+            if len(calls)==1: queue.change(self.folder,'pause',{})
+        queue.run(self.folder, queue.start(self.folder)['ticket'], process)
+        self.assertEqual(calls, [(first['id'], 'add_cotracker')])
+        restarted = FolderQueue(self.library.root)
+        restarted.run(self.folder, restarted.start(self.folder)['ticket'], process)
+        self.assertEqual(len(calls), 3)
+        self.assertIn((second['id'], 'add_cotracker'), calls)
+        self.assertEqual(sum(task is None for _, task in calls), 1)
+        self.assertTrue(all(i['state']=='ready' for i in restarted.read(self.folder)['items']))
+        restarted.change(self.folder,'clear_finished',{})
+        self.assertEqual(restarted.change(self.folder,'include_drafts',{})['drafts_added'], 0)
+        before=self.folders.editors.path(first['editor_session']).read_bytes()
+        refreshed=restarted.change(self.folder,'include_drafts',{'recheck':True})
+        self.assertGreaterEqual(refreshed['drafts_added'],2)
+        self.assertTrue(all(i['state']=='waiting' for i in refreshed['items']))
+        self.assertEqual(self.folders.editors.path(first['editor_session']).read_bytes(),before)
+
+    def test_draft_comparison_failure_keeps_ready_draft_and_retries(self):
+        entry = self.draft(1); queue = self.queue([1])
+        queue.change(self.folder,'method',{'method':'cotracker'})
+        queue.change(self.folder,'include_drafts',{})
+        before = self.folders.editors.path(entry['editor_session']).read_bytes()
+        def fail(entry): raise OSError('Vision unavailable')
+        queue.run(self.folder, queue.start(self.folder)['ticket'], fail)
+        row = queue.read(self.folder)['items'][0]
+        self.assertEqual(row['state'],'error'); self.assertEqual(row['task'],'add_cotracker')
+        decision = self.folders.read(self.folder)['decisions'][entry['id']]
+        self.assertEqual(decision['batch_result'],'ready')
+        self.assertNotIn('cotracker_pass_source', decision)
+        self.assertEqual(before,self.folders.editors.path(entry['editor_session']).read_bytes())
+        queue.change(self.folder,'retry',{'key':row['key']})
+        calls=[]
+        queue.run(self.folder,queue.start(self.folder)['ticket'],lambda entry:calls.append(entry['_queue_task']))
+        self.assertEqual(calls,['add_cotracker'])
+
+    def test_draft_inclusion_skips_approved_ignored_manual_and_set_aside(self):
+        entries = [self.draft(i) for i in range(1,6)]
+        state = self.folders.read(self.folder)
+        state['decisions'][entries[0]['id']]['status']='approved'
+        state['decisions'][entries[1]['id']]['status']='ignored'
+        state['civitai_set_aside']={'3':dict(id='3',clip=entries[2]['id'],name=entries[2]['name'],category='')}
+        self.folders.write(state)
+        plan=self.folders.plans.read(entries[3]['timeline'])
+        plan['plan']['tracking'][0].pop('automatic');self.folders.plans.write(plan)
+        queue=FolderQueue(self.library.root)
+        with self.assertRaisesRegex(ValueError,'CoTracker'):queue.change(self.folder,'include_drafts',{})
+        queue.change(self.folder,'method',{'method':'cotracker'})
+        self.assertEqual([i['id'] for i in queue.change(self.folder,'include_drafts',{})['items']],['5'])
+        self.assertEqual([i['id'] for i in queue.change(self.folder,'include_drafts',{'recheck':True})['items']],['5'])
+        # A review decision made after inclusion also protects the script.
+        state=self.folders.read(self.folder);state['decisions'][entries[4]['id']]['status']='approved';self.folders.write(state)
+        calls=[]
+        queue.run(self.folder,queue.start(self.folder)['ticket'],lambda entry:calls.append(entry))
+        self.assertEqual(calls,[])
+        self.assertEqual(queue.read(self.folder)['items'][0]['state'],'approved')
+
     def test_selection_is_persistent_deduplicated_and_does_not_download(self):
         with patch('sam3d_funscript.civitai_library.fetch_json') as fetch:
             queue=self.queue([1,2]);self.queue([2,3])
@@ -40,6 +131,87 @@ class FolderQueueTests(unittest.TestCase):
         self.assertTrue(all(i['state']=='waiting' for i in saved['items']))
         with self.assertRaises(ValueError):queue.change(self.folder,'add',{'items':[{'id':'4'},{'id':'invalid'}]})
         self.assertEqual(len(queue.read(self.folder)['items']),3)
+
+    def test_download_pass_reuses_local_clips_and_leaves_inference_for_later(self):
+        self.local('Neutral_civitai_2.mp4');_,transfer=self.network();queue=self.queue([1,2,3]);processed=[]
+        result=queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],lambda entry:processed.append(entry['id']))
+        self.assertEqual(processed,[])
+        self.assertEqual(transfer.call_count,2)
+        self.assertEqual(result['stage'],'paused');self.assertTrue(result['download_only'])
+        saved=queue.read(self.folder)
+        self.assertEqual([item['id'] for item in saved['items']],['1','2','3'])
+        self.assertTrue(all(item['state']=='waiting' and item['clip'] for item in saved['items']))
+        self.assertTrue(all(not entry['draft'] and not entry['processed'] for entries in self.library.catalogue(self.folder)['items'].values() for entry in entries))
+        transitions=[];write=queue.folders.write
+        def record_write(state):
+            transitions.extend(i['state'] for i in state['processing_queue']['items'])
+            return write(state)
+        with patch.object(queue.folders,'entry',wraps=queue.folders.entry) as lookup, \
+             patch.object(queue.folders,'write',side_effect=record_write), \
+             patch('sam3d_funscript.civitai_library.CivitaiLibrary.download') as download:
+            queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        lookup.assert_not_called();download.assert_not_called()
+        self.assertNotIn('downloading',transitions,'Local files must not masquerade as new downloads')
+        self.assertEqual(transfer.call_count,2,'A repeated download pass skips existing videos')
+        queue.run(self.folder,queue.start(self.folder)['ticket'],lambda entry:processed.append(entry['id']))
+        self.assertEqual(len(processed),3);self.assertEqual(transfer.call_count,2)
+        self.assertTrue(all(item['state']=='ready' for item in queue.read(self.folder)['items']))
+
+    def test_download_pass_restores_missing_file_even_with_a_saved_local_clip_id(self):
+        _,transfer=self.network();queue=self.queue([1,2])
+        queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        old=queue.read(self.folder)['items'][0]
+        entry,path=self.folders.entry(self.folder,old['clip']);path.unlink()
+        queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        self.assertEqual(transfer.call_count,3,'Only the missing file should be downloaded again')
+        self.assertTrue(path.is_file())
+        self.assertTrue(all(i['state']=='waiting' and i['clip'] for i in queue.read(self.folder)['items']))
+
+    def test_download_pass_pause_resume_and_background_start(self):
+        _,transfer=self.network();queue=self.queue([1,2,3])
+        def transfer_and_pause(url,path,progress):
+            shutil.copy2(self.fixture,path)
+            queue.change(self.folder,'pause',{})
+        transfer.side_effect=transfer_and_pause
+        with patch('sam3d_funscript.folder_queue.threading.Thread') as worker:
+            started=queue.start_downloads(self.folder)
+            self.assertTrue(started['download_only']);worker.return_value.start.assert_called_once()
+            self.assertEqual(transfer.call_count,0)
+            with self.assertRaises(PlanConflict):queue.start(self.folder)
+            worker.call_args.kwargs['target']()
+        saved=queue.read(self.folder);self.assertEqual(saved['stage'],'paused')
+        self.assertEqual([bool(item['clip']) for item in saved['items']],[True,False,False])
+        transfer.side_effect=lambda url,path,progress:shutil.copy2(self.fixture,path)
+        queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        self.assertEqual(transfer.call_count,3)
+        self.assertTrue(all(item['state']=='waiting' and item['clip'] for item in queue.read(self.folder)['items']))
+
+    def test_download_pass_continues_after_failure_and_retry_keeps_finished_files(self):
+        fetch,transfer=self.network();queue=self.queue([1,2,3]);normal=fetch.side_effect
+        def fail_second(url,token):
+            if parse_qs(urlsplit(url).query)['imageId']==['2']:raise OSError('Temporary download failure')
+            return normal(url,token)
+        fetch.side_effect=fail_second
+        queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        saved=queue.read(self.folder)
+        self.assertEqual([item['state'] for item in saved['items']],['waiting','error','waiting'])
+        self.assertEqual(transfer.call_count,2)
+        fetch.side_effect=normal;queue.change(self.folder,'retry',{'key':saved['items'][1]['key']})
+        queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        self.assertEqual(transfer.call_count,3)
+        self.assertTrue(all(item['state']=='waiting' for item in queue.read(self.folder)['items']))
+
+    def test_set_aside_during_download_cannot_queue_later_processing(self):
+        _,transfer=self.network();queue=self.queue([1,2]);normal=transfer.side_effect
+        def transfer_and_set_aside(url,path,progress):
+            normal(url,path,progress)
+            queue.change(self.folder,'set_aside',{'items':[{'id':'1'},{'id':'2'}]})
+        transfer.side_effect=transfer_and_set_aside
+        queue.run(self.folder,queue.start(self.folder,download_only=True)['ticket'],None)
+        self.assertEqual(transfer.call_count,1)
+        saved=queue.read(self.folder)
+        self.assertEqual([(item['id'],item['state']) for item in saved['items']],[('1','skipped')])
+        with self.assertRaises(ValueError):queue.start(self.folder)
 
     def test_missing_queue_record_recovers_order_and_pending_destinations(self):
         queue=self.queue([1,2,3]);queue.change(self.folder,'first',{'key':queue.read(self.folder)['items'][2]['key']})

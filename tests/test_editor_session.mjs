@@ -27,7 +27,9 @@ function harness(t) {
     let beforeRead, beforePost, posts=0, downloads=[], nextTimer=0;const timers=new Map(),reads=[];
     globalThis.location={search:'?session='+ 'a'.repeat(32)};
     globalThis.document={getElementById:()=>null};
-    globalThis.window={addEventListener:()=>{}};
+    const listeners=new Map();
+    globalThis.window={addEventListener:(name,fn)=>{const list=listeners.get(name)||[];list.push(fn);listeners.set(name,list);},
+        dispatchEvent:event=>{for(const fn of listeners.get(event.type)||[])fn(event);}};
     globalThis.setTimeout=(callback,ms)=>{const id=++nextTimer;timers.set(id,{callback,ms});return id;};
     globalThis.clearTimeout=id=>timers.delete(id);
     globalThis.BroadcastChannel=class {constructor(){channels.push(this)}postMessage(data){this.messages??=[];this.messages.push(data);}};
@@ -250,4 +252,59 @@ test('Prefetch never creates a missing editor draft',async t=>{
     globalThis.fetch=async()=>Response.json(null);
     let fallback=false;const a=h.editor();await a.session.load(()=>{fallback=true;return fixture()});
     assert.equal(fallback,false);assert.equal(a.project,null);assert.equal(h.posts,0);
+});
+
+test('Edits on different source tracks save together without losing the new detection',async t=>{
+    const h=harness(t),second=structuredClone(h.state.project.timeline.tracks[0]);second.id='track_1';h.state.project.timeline.tracks.push(second);
+    const a=h.editor(),b=h.editor();await a.session.load();await b.session.load();
+    a.project.timeline.tracks[0].script.actions[0].pos=43;a.project.manual_edits=true;a.session.changed();
+    b.project.timeline.tracks[1].script.actions[0].pos=36;b.project.manual_edits=true;b.session.changed();
+    await a.session.flush();await b.session.flush();
+    assert.equal(h.state.project.timeline.tracks[0].script.actions[0].pos,43);
+    assert.equal(h.state.project.timeline.tracks[1].script.actions[0].pos,36);
+    assert.equal(b.project.timeline.tracks[0].script.actions[0].pos,43);assert.equal(b.recoveries.at(-1),null);
+});
+
+test('A new detection can arrive while an unchanged older source track is being edited',async t=>{
+    const h=harness(t),a=h.editor();await a.session.load();
+    a.project.timeline.tracks[0].script.actions[0].pos=38;a.session.changed();
+    const source=structuredClone(h.state.project.timeline.sources[0]);source.id='new_detection';h.state.project.timeline.sources.push(source);
+    h.state.project.timeline.latest={new:source.id};
+    const track=structuredClone(h.state.project.timeline.tracks[0]);track.id='track_1';track.source=source.id;h.state.project.timeline.tracks.push(track);
+    h.state.project.scripts.L0.actions[0].pos=60;h.state.revision++;
+    await a.session.flush();
+    assert.equal(a.project.timeline.tracks.length,2);assert.equal(a.project.timeline.tracks[0].script.actions[0].pos,38);
+    assert.equal(h.state.project.scripts.L0.actions[0].pos,60);assert.equal(a.project.scripts.L0.actions[0].pos,60);
+    assert.equal(a.recoveries.at(-1),null);
+});
+
+test('Source-track rebasing refuses competing curves, changed locks and replaced geometry',async t=>{
+    const h=harness(t);
+    for(const update of [p=>p.timeline.tracks[0].script.actions[0].pos=70,p=>p.timeline.tracks[0].locked=true,
+        p=>p.timeline.sources[0].data.scripts.L0.actions[0].pos=91,p=>p.times_ms.push(2000)]){
+        h.state.project=fixture();h.state.project.timeline.sources[0].geometry='base';h.state.revision++;
+        const a=h.editor();await a.session.load();a.project.timeline.tracks[0].script.actions[0].pos=38;a.session.changed();
+        update(h.state.project);h.state.revision++;
+        await assert.rejects(a.session.flush(),/Another editor/);
+        assert.equal(a.project.timeline.tracks[0].script.actions[0].pos,38);assert.ok(a.recoveries.at(-1));
+    }
+});
+
+test('A split arriving during a refresh is read again before refresh finishes',async t=>{
+    const h=harness(t);let split=false;
+    const a=h.editor({validate:async()=>{
+        if(split){split=false;h.state.revision++;h.state.project.timeline.tracks.push({...structuredClone(h.state.project.timeline.tracks[0]),id:'split_child'});void window.s3fUpdate();}
+        return null;
+    }});
+    await a.session.load();h.state.revision++;split=true;
+    await window.s3fUpdate();
+    assert.equal(a.project.timeline.tracks.length,2);assert.equal(window.s3fEditorRevision(),h.state.revision);
+});
+
+test('Opening Motion Studio after applying a split refreshes the saved tracks',async t=>{
+    const h=harness(t),a=h.editor();await a.session.load();
+    h.state.revision++;h.state.project.timeline.tracks.push({...structuredClone(h.state.project.timeline.tracks[0]),id:'split_child'});
+    window.dispatchEvent(new Event('s3f-editor-visible'));
+    for(let i=0;i<50&&a.project.timeline.tracks.length!==2;i++)await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(a.project.timeline.tracks.length,2);assert.equal(h.posts,0);
 });

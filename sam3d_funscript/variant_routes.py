@@ -10,9 +10,11 @@ from .variants import VariantStore, identifier
 
 
 async def submit(server, folder, clip, job):
-    import execution
     graph = {'variant': {'class_type': 'S3F_VideoVariant', 'inputs': {
         'folder': folder, 'clip': clip, 'request_id': job['id']}}}
+    if hasattr(server, "submit_graph"):
+        return await server.submit_graph(graph, job["prompt_id"])
+    import execution
     data = server.trigger_on_prompt({'prompt': graph, 'prompt_id': job['prompt_id']})
     graph = data['prompt']; server.node_replace_manager.apply_replacements(graph)
     valid = await execution.validate_prompt(job['prompt_id'], graph, None)
@@ -99,7 +101,7 @@ def register(server, store_factory):
             async with slots:
                 if operation == 'status':
                     result = await asyncio.to_thread(variants.reconcile, folder, clip, active())
-                    if body.get('models', False): result['capabilities'] = await asyncio.to_thread(capabilities)
+                    if body.get('models', False): result['capabilities'] = (await server.capabilities('variants'))['variants'] if hasattr(server, 'capabilities') else await asyncio.to_thread(capabilities)
                 elif operation == 'save': result = await asyncio.to_thread(variants.save, folder, clip, body)
                 elif operation == 'remove_asset': result = await asyncio.to_thread(variants.remove_asset, folder, clip, body.get('role'))
                 elif operation == 'rename': result = await asyncio.to_thread(variants.rename, folder, clip, body.get('take'), body.get('name'))
@@ -108,7 +110,9 @@ def register(server, store_factory):
                     if job.get('state') in ('running', 'queued'):
                         server.prompt_queue.delete_queue_item(lambda item: item[1] == job['prompt_id'])
                         running, _ = server.prompt_queue.get_current_queue()
-                        if any(item[1] == job['prompt_id'] for item in running):
+                        if hasattr(server, 'cancel_prompt'):
+                            server.cancel_prompt(job['prompt_id'])
+                        elif any(item[1] == job['prompt_id'] for item in running):
                             import nodes
                             nodes.interrupt_processing()
                         else:
@@ -117,7 +121,7 @@ def register(server, store_factory):
                 elif operation in ('prompt', 'mask', 'generate', 'retry'):
                     value = await asyncio.to_thread(variants.reconcile, folder, clip, active())
                     kind = value['job'].get('kind') if operation == 'retry' else operation
-                    if kind != 'prompt':
+                    if kind != 'prompt' and not hasattr(server, 'submit_graph'):
                         await asyncio.to_thread(validate_models, value['job']['settings'] if operation == 'retry' else value['settings'], kind)
                     job = await asyncio.to_thread(variants.retry, folder, clip) if operation == 'retry' else await asyncio.to_thread(variants.prepare, folder, clip, operation, body.get('request_id'))
                     if job['state'] == 'queued' and job['prompt_id'] not in active():

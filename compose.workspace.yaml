@@ -1,0 +1,22 @@
+services:
+  motion-workspace:
+    image: motion-workspace:local
+    build:
+      context: .
+      dockerfile: Dockerfile.workspace
+    container_name: motion-workspace
+    user: "99:100"
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    volumes:
+      - /mnt/user/appdata/motion-workspace/data:/data
+      - /mnt/user/comfyui:/media/unraid/comfyui:ro
+      - /mnt/user/comfyui/output/sam3d_funscript:/media/unraid/comfyui/output/sam3d_funscript
+      - /mnt/user/Davinci:/media/unraid/davinci:ro
+      - /mnt/user/Davinci/Funscripts/civred-clip:/media/unraid/davinci/Funscripts/civred-clip
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/api/status', timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3

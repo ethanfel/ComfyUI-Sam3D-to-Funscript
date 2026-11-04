@@ -47,6 +47,22 @@ def fake_extract(source, model_file, cache_dir, **kwargs):
 
 
 class PlanTests(unittest.TestCase):
+    def test_segment_audio_sync_is_optional_boolean_for_both_tracking_methods(self):
+        from sam3d_funscript.processing_timeline import _stable
+        from sam3d_funscript.processing_split import configuration
+        for method in ('sam3d', 'image_motion'):
+            with self.subTest(method=method):
+                plain = normalize_plan({'tracking': [region(method=method)]}, info())
+                off = normalize_plan({'tracking': [region(method=method, audio_sync=False)]}, info())
+                marked = normalize_plan({'tracking': [region(method=method, audio_sync=True)]}, info())
+                self.assertEqual(plain, off)
+                self.assertTrue(marked['tracking'][0]['audio_sync'])
+                self.assertEqual(_stable(plain['tracking'][0]), _stable(marked['tracking'][0]))
+                self.assertEqual(configuration(plain['tracking'][0]), configuration(marked['tracking'][0]))
+                for value in ('true', 1, None):
+                    with self.assertRaisesRegex(ValueError, 'audio sync flag must be a boolean'):
+                        normalize_plan({'tracking': [region(method=method, audio_sync=value)]}, info())
+
     def test_fractional_stabilization_boundary_does_not_include_the_previous_scene(self):
         cut = 161958.33333333334
         current = info(end=170250)

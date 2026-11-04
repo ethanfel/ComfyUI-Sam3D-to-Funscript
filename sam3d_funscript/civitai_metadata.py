@@ -1,5 +1,6 @@
 """Shared public video metadata, independent of downloads and processing state."""
 import json
+import math
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,8 @@ from .reference import atomic_json
 LOCK = threading.RLock()
 RUNNING = set()
 PUBLIC_FIELDS = ('creator_username', 'post_id', 'civitai_metadata')
-DETAIL_FIELDS = ('created_at', 'width', 'height', 'base_model', 'model_version_ids', 'content_rating', 'stats', 'site', 'fetched_at', 'tags', 'tags_site', 'tags_fetched_at')
+DETAIL_FIELDS = ('created_at', 'width', 'height', 'base_model', 'model_version_ids', 'content_rating', 'stats', 'site', 'fetched_at', 'tags', 'tags_site', 'tags_fetched_at', 'tags_version')
+TAG_VERSION = 1
 
 
 def source_tags(value):
@@ -25,6 +27,13 @@ def source_tags(value):
         try: identifier = video_id(tag.get('id'))
         except ValueError: continue
         tags[identifier] = dict(id=identifier, name=name.strip())
+        # Civitai VotableTagModel: score is weighted support, not a probability.
+        for key in ('score', 'upVotes', 'downVotes'):
+            value = tag.get(key)
+            if type(value) in (int, float) and abs(value) <= 1e12 and math.isfinite(value) and (key != 'upVotes' or value >= 0):
+                tags[identifier][key] = value
+        for key in ('automated', 'concrete', 'needsReview'):
+            if type(tag.get(key)) is bool: tags[identifier][key] = tag[key]
     return list(tags.values())
 
 
@@ -96,6 +105,10 @@ class CivitaiMetadata:
                 if not metadata: continue
                 identifier = record['id']; old = saved.get(identifier, {})
                 saved[identifier] = {**old, **metadata} if metadata['fetched_at'] >= old.get('fetched_at', '') else {**metadata, **old}
+                # A normal browse response must not overwrite detailed per-image votes.
+                if old.get('tags_version') == TAG_VERSION:
+                    for key in ('tags', 'tags_site', 'tags_fetched_at', 'tags_version'):
+                        if key in old: saved[identifier][key] = old[key]
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(self.path, saved)
 
@@ -103,7 +116,7 @@ class CivitaiMetadata:
         with LOCK:
             saved = self.read()
             record = saved.setdefault(identifier, dict(id=identifier))
-            record.update(tags=tags, tags_site=site, tags_fetched_at=datetime.now(timezone.utc).isoformat())
+            record.update(tags=source_tags(tags), tags_site=site, tags_fetched_at=datetime.now(timezone.utc).isoformat(), tags_version=TAG_VERSION)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(self.path, saved)
 
@@ -124,15 +137,18 @@ class CivitaiMetadata:
         path = self.job_path(folder); path.parent.mkdir(parents=True, exist_ok=True)
         atomic_json(path, job)
 
-    def start(self, folder, identifiers, site, token, force=False):
+    def start(self, folder, identifiers, site, token, force=False, *, tags_only=False):
         from .civitai_library import SITES, video_id
         from .processing_store import PlanConflict
         if site not in SITES or type(force) is not bool: raise ValueError('Choose a supported site and refresh mode.')
         identifiers = sorted({video_id(value) for value in identifiers})
         with LOCK:
             if any(root == str(self.root) for root, _ in RUNNING): raise PlanConflict('A metadata update is already running.')
-            saved = self.read(); pending = [identifier for identifier in identifiers if force or not saved.get(identifier, {}).get('fetched_at')]
-            job = dict(stage='running' if pending else 'complete', completed=0, total=len(pending), skipped=len(identifiers)-len(pending), errors=[], site=site)
+            saved = self.read()
+            pending = [identifier for identifier in identifiers if force or
+                       (saved.get(identifier, {}).get('tags_version') != TAG_VERSION or saved.get(identifier, {}).get('tags_site') != site
+                        if tags_only else not saved.get(identifier, {}).get('fetched_at'))]
+            job = dict(stage='running' if pending else 'complete', completed=0, total=len(pending), skipped=len(identifiers)-len(pending), errors=[], site=site, kind='tags' if tags_only else 'metadata')
             self.publish(folder, job)
             if pending:
                 RUNNING.add((str(self.root), folder))
@@ -150,6 +166,20 @@ class CivitaiMetadata:
     def run(self, folder, identifiers, site, token, job):
         from .civitai_library import CivitaiLibrary, fetch_json
         try:
+            if job.get('kind') == 'tags':
+                from .clip_tags import civitai_tag_data
+                for identifier in identifiers:
+                    if self.status(folder)['stage'] == 'stopping': job['stage'] = 'stopped'; break
+                    try: self.save_tags(identifier, site, civitai_tag_data(identifier, site, token))
+                    except (ValueError, OSError) as error:
+                        job['errors'].append(dict(id=identifier,error=str(error)[:700])); job['stage']='error'; break
+                    job['completed'] += 1
+                    with LOCK:
+                        if self.status(folder)['stage'] == 'stopping': job['stage'] = 'stopped'
+                        self.publish(folder, job)
+                    if job['stage'] == 'stopped': break
+                if job['stage'] == 'running': job['stage']='complete'
+                return
             for offset in range(0, len(identifiers), 20):
                 with LOCK:
                     if self.status(folder)['stage'] == 'stopping': job['stage']='stopped';break

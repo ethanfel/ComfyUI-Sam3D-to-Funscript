@@ -247,7 +247,7 @@ export function h3Project({folder, change, run, open, host}){
         $('summary').textContent=`${saved}/${mains.length} main scripts saved · ${mains.filter(e=>e.batch_result==='ready'&&e.status==='pending').length} drafts · ${count} takes in view`;
         document.getElementById('approve').textContent=entry?.existing.length?'Approve & replace funscript':'Approve & save funscript';
         document.getElementById('approve-next').textContent='Approve & next take';
-        document.getElementById('ignore').textContent='Exclude take';document.getElementById('ignore-next').textContent='Exclude & next';
+        document.getElementById('ignore').textContent='Exclude & next';
         document.getElementById('restore').textContent='Restore take';
         document.getElementById('open').textContent='Open selected take';
         document.getElementById('approval-hint').textContent=entry?`Saves Main beside ${entry.name.split('/').at(-1)} in this take’s project folder, ready for FunCiv. Existing scripts are backed up before replacement.`:'';

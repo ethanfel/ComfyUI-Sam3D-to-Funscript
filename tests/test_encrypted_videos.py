@@ -119,6 +119,12 @@ class EncryptedVideoTests(unittest.TestCase):
         api,remote,download=self.memory_hub()
         with patch('huggingface_hub.HfApi',return_value=api), patch('huggingface_hub.hf_hub_download',side_effect=download):
             result,_=self.run_upload();self.assertEqual(result['uploaded'],3)
+            state['foley']['clips'][clip]['takes'][0]['category_paths']=['Sound/New label'];self.store.write(state)
+            with patch('sam3d_funscript.encrypted_videos.encrypt_video',side_effect=AssertionError('Only the index should change')):
+                relabeled,_=self.run_upload()
+            self.assertEqual(relabeled['uploaded'],0)
+            latest=self.root/'relabeled-index';latest.write_bytes(remote[relabeled['video_index']])
+            self.assertEqual(next(row for row in read_index(latest,KEY)['files'] if row['metadata']['kind']=='foley')['metadata']['category_paths'],['Sound/New label'])
             state['foley']['clips'][clip]['takes'][0]['category_paths']=[];self.store.write(state)
             removed,_=self.run_upload();self.assertEqual((removed['uploaded'],removed['unchanged']),(0,2))
             self.assertNotEqual(removed['video_index'],result['video_index'])
@@ -168,6 +174,45 @@ class EncryptedVideoTests(unittest.TestCase):
         self.assertEqual(len([n for n,v in remote.items() if v.startswith(MAGIC)]),2)
         index=self.root/'last-index.s3fenc';index.write_bytes(remote[result['video_index']])
         self.assertEqual(read_index(index,KEY)['video_files'],2,'Retry index includes prior committed videos')
+
+    def test_legacy_receipts_reuse_content_after_move_and_restore_latest_metadata(self):
+        source=self.video();api,remote,download=self.memory_hub()
+        with patch('huggingface_hub.HfApi',return_value=api),patch('huggingface_hub.hf_hub_download',side_effect=download):
+            self.run_upload()
+            receipts=self.root/'receipts.json';saved=json.loads(receipts.read_text())
+            saved['keys'][0].pop('hashes');saved['keys'][0].pop('indexes');receipts.write_text(json.dumps(saved))
+            moved=self.videos/'Classic/new-name.mp4';moved.parent.mkdir();source.rename(moved)
+            with patch('sam3d_funscript.encrypted_videos.encrypt_video',side_effect=AssertionError('Must reuse ciphertext')):
+                result,_=self.run_upload()
+            self.assertEqual((result['uploaded'],result['unchanged']),(0,1))
+            index=self.root/'latest-index';index.write_bytes(remote[result['video_index']]);entry=read_index(index,KEY)['files'][0]
+            self.assertEqual(entry['metadata']['source_name'],'Classic/new-name.mp4')
+            self.assertEqual(entry['metadata']['category'],'Classic')
+            bundle=self.root/Path(entry['bundle']).name;bundle.write_bytes(remote[entry['bundle']])
+            restored=decrypt_video(bundle,self.root/'restored-latest',KEY,index_entry=entry)
+            self.assertEqual(restored['source_name'],'Classic/new-name.mp4')
+            self.assertEqual((self.root/'restored-latest/video.mp4').read_bytes(),moved.read_bytes())
+            with patch('sam3d_funscript.encrypted_videos.digest_file',side_effect=AssertionError('Unchanged files use cached hashes')):
+                self.run_upload()
+        self.assertEqual(len([data for data in remote.values() if data.startswith(MAGIC)]),1)
+
+    def test_identical_copies_share_blob_and_keep_both_locations(self):
+        self.video('A/a.mp4',b'same');self.video('B/b.mp4',b'same')
+        api,remote,download=self.memory_hub()
+        with patch('huggingface_hub.HfApi',return_value=api),patch('huggingface_hub.hf_hub_download',side_effect=download):
+            result,_=self.run_upload()
+        self.assertEqual((result['uploaded'],result['unchanged']),(1,1))
+        path=self.root/'index';path.write_bytes(remote[result['video_index']]);rows=read_index(path,KEY)['files']
+        self.assertEqual(len(rows),2);self.assertEqual(len({row['bundle'] for row in rows}),1)
+        self.assertEqual({row['metadata']['source_name'] for row in rows},{'A/a.mp4','B/b.mp4'})
+
+    def test_changed_bytes_with_same_size_and_mtime_upload_new_content(self):
+        source=self.video(content=b'old');api,remote,download=self.memory_hub()
+        with patch('huggingface_hub.HfApi',return_value=api),patch('huggingface_hub.hf_hub_download',side_effect=download):
+            self.run_upload();before=source.stat();source.write_bytes(b'new');os.utime(source,ns=(before.st_atime_ns,before.st_mtime_ns))
+            result,_=self.run_upload()
+        self.assertEqual(result['uploaded'],1)
+        self.assertEqual(len([data for data in remote.values() if data.startswith(MAGIC)]),2)
 
     def test_publisher_never_reads_whole_video_bundle_into_memory(self):
         self.video(content=b'x'*(CHUNK*2))

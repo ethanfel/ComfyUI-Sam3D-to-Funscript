@@ -1,13 +1,13 @@
 // A category may point at a soundtrack while the clip identity stays unchanged.
 export function matchesCategory(entry, category) {
-    return !category || entry.name.startsWith(category+'/') || (entry.foley_categories||[]).some(take=>
+    return !category || entry.name.startsWith(category+'/') || (entry.category_paths||[]).some(path=>path===category||path.startsWith(category+'/')) || (entry.foley_categories||[]).some(take=>
         take.category_paths.some(path=>path===category||path.startsWith(category+'/')));
 }
 
 export function categoryChoices(entries) {
     const paths=new Set();
     for(const entry of entries){
-        const names=[entry.name.split('/').slice(0,-1).join('/'),...(entry.foley_categories||[]).flatMap(t=>t.category_paths)];
+        const names=[entry.name.split('/').slice(0,-1).join('/'),...(entry.category_paths||[]),...(entry.foley_categories||[]).flatMap(t=>t.category_paths)];
         for(const name of names){const parts=name.split('/').filter(Boolean);while(parts.length){paths.add(parts.join('/'));parts.pop();}}
     }
     return [...paths].sort();
@@ -15,7 +15,7 @@ export function categoryChoices(entries) {
 
 export function categoryPlayback(entry, categories) {
     if(!entry||categories.includes(''))return entry;
-    if(categories.some(category=>entry.name.startsWith(category+'/')))return entry;
+    if(categories.some(category=>entry.name.startsWith(category+'/')||(entry.category_paths||[]).some(path=>path===category||path.startsWith(category+'/'))))return entry;
     const matching=(entry.foley_categories||[]).filter(take=>take.category_paths.some(path=>
         categories.some(category=>path===category||path.startsWith(category+'/'))));
     const take=matching.find(t=>t.take===entry.foley)||matching[0];
@@ -23,7 +23,7 @@ export function categoryPlayback(entry, categories) {
 }
 
 // Keep category suggestions in the page, aligned with their editable destination.
-export function categoryPicker(input, source) {
+export function categoryPicker(input, source, {allowNew=true}={}) {
     const root=input.parentElement, doc=input.ownerDocument, win=doc.defaultView;
     const toggle=doc.createElement('button'), menu=doc.createElement('div'), list=doc.createElement('div'), count=doc.createElement('div');
     toggle.type='button';toggle.className='category-picker-toggle';toggle.textContent='▾';toggle.tabIndex=-1;
@@ -69,7 +69,7 @@ export function categoryPicker(input, source) {
         const score=value=>normalized(leaf(value))===normalized(query)?0:terms.every(term=>normalized(leaf(value)).includes(term))?1:2;
         const matches=names.filter(name=>terms.every(term=>normalized(name).includes(term)))
             .sort((a,b)=>score(a)-score(b)||a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'}));
-        const typed=query.trim(),create=!!typed&&!names.some(name=>name===typed);
+        const typed=query.trim(),create=allowNew&&!!typed&&!names.some(name=>name===typed);
         values=create?[...matches,typed]:matches;
         list.replaceChildren(...values.map((value,index)=>{
             const option=doc.createElement('div'),title=doc.createElement('strong'),parent=doc.createElement('small');
@@ -80,7 +80,7 @@ export function categoryPicker(input, source) {
             if(isNew)option.classList.add('category-picker-new');
             option.append(title,parent);return option;
         }));
-        count.textContent=matches.length?`${matches.length} ${terms.length?'matching ':''}${matches.length===1?'category':'categories'}`:typed?'No existing category matches.':'No saved categories. Type a new category.';
+        count.textContent=matches.length?`${matches.length} ${terms.length?'matching ':''}${matches.length===1?'category':'categories'}`:typed?'No existing category matches.':allowNew?'No saved categories. Type a new category.':'No existing categories.';
         menu.scrollTop=0;
         mark(query?0:values.indexOf(input.value));position();
         if(active>=0)mark(active,true);
@@ -117,8 +117,9 @@ export function categoryPicker(input, source) {
     list.addEventListener('pointermove',event=>{const option=event.target.closest('[role=option]');if(option)mark(Number(option.dataset.index));});
     list.addEventListener('click',event=>{const option=event.target.closest('[role=option]');if(option)choose(Number(option.dataset.index));});
     input.addEventListener('blur',close);
-    doc.addEventListener('pointerdown',event=>{if(!root.contains(event.target))close();});
+    const outside=event=>{if(!root.contains(event.target))close();};
+    doc.addEventListener('pointerdown',outside);
     const reposition=()=>{if(!menu.hidden&&!positionFrame)positionFrame=win.requestAnimationFrame(()=>{positionFrame=0;position();});};
     win.addEventListener('resize',reposition);win.addEventListener('scroll',reposition,{capture:true,passive:true});
-    return {refresh,close};
+    return {refresh,close,destroy(){close();doc.removeEventListener('pointerdown',outside);win.removeEventListener('resize',reposition);win.removeEventListener('scroll',reposition,true);if(positionFrame)win.cancelAnimationFrame(positionFrame);}};
 }

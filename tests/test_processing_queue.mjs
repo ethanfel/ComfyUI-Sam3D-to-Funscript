@@ -123,3 +123,17 @@ try{
  }
 }finally{api.fetchApi=fetchNormally;clearInterval(keepAlive)}
 console.log('Timeline status timeouts release the shared processing guard; completed jobs and later runs remain usable');
+
+{
+ const targetPlan={...plan,tracking:[{id:'t',start_ms:0,end_ms:2000,method:'image_motion',enabled:true,locked:false}]};
+ const image_target={region_id:'t',at_ms:100,target:'hand'},before={prepared,notified};
+ await handlers.get('message')({origin,source:win,data:{type:'s3f-timeline-process',node:1,session,request:'target',operation:'auto_target',image_target,revision:4,plan:targetPlan}});
+ assert.equal(replies.at(-1).state,'complete');
+ assert.equal(queued.prompt.output[1].inputs.operation,'auto_target');
+ assert.deepEqual(JSON.parse(queued.prompt.output[1].inputs.plan_json),{revision:4,plan:targetPlan,image_target});
+ assert.equal(prepared,before.prepared);assert.equal(notified,before.notified,'Point proposals do not reload motion editors');
+ targetPlan.tracking[0].locked=true;queued=null;
+ await handlers.get('message')({origin,source:win,data:{type:'s3f-timeline-process',node:1,session,request:'locked-target',operation:'auto_target',image_target,revision:4,plan:targetPlan}});
+ assert.equal(queued,null);assert.match(replies.at(-1).error,/unlocked image-motion/);
+ console.log('Auto target uses the native queue, preserves motion editors and rejects locked regions');
+}

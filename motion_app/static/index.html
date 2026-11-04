@@ -1,0 +1,4 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Motion Workspace</title><link rel="stylesheet" href="/app/app.css"></head><body>
+<header><strong>Motion Workspace</strong><select id="library" aria-label="Library"></select><span id="workers">Connecting to workers…</span><button id="queueToggle">Jobs</button><button id="pause">Pause queue</button></header>
+<section id="queuePanel" hidden><div class="queueTitle"><strong>Processing jobs</strong><span>Main first · secondary when main is busy · editing stays available</span></div><div id="jobs"></div></section>
+<div id="error" role="status" hidden></div><iframe id="workspace" title="Library and motion editors"></iframe><script type="module" src="/app/app.js"></script></body></html>

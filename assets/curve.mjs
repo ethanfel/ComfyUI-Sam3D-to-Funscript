@@ -279,7 +279,7 @@ const automaticCache=new WeakMap();
 export function motionForAxis(project, axis, component=project.config.axis_settings[axis].component, calibration) {
     const offset=axis.startsWith("R")?3:0;
     if(component!=="auto"){
-        const origin=component+offset===0?project.metadata.image_motion?.signal_origin??0:0;
+        const origin=component+offset===0?project.metadata?.image_motion?.signal_origin??0:0;
         const sample=row=>Number.isFinite(row[component+offset])?row[component+offset]-origin:null;
         return {raw:project.raw.map(sample),processed:project.processed.map(sample),spans:[]};
     }

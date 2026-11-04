@@ -41,6 +41,7 @@ export function voicePrompt(prompt,enabled){
 }
 
 export function folderFoley({folder, videos, changed, categories=()=>[]}) {
+    const preparedClips=new Map();
     const root=document.createElement('details');root.id='foley-panel';root.hidden=true;
     root.innerHTML=`<summary>Foley &amp; voice · <span id="foley-summary">Original soundtrack</span></summary>
     <div class="foley-layout"><section class="foley-compose" aria-labelledby="foley-compose-title"><h3 id="foley-compose-title">Sound direction &amp; prompt</h3><div class="controls"><label>Audio mode <select id="foley-mode" aria-describedby="foley-mode-hint"><option value="foley">Foley</option><option value="inner_voice">Inner voice + Foley</option><option value="voice">Voice + Foley</option></select></label></div>
@@ -57,7 +58,7 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
     <p class="hint">Random draws a voice for each new take; Choose a voice keeps your selection. Segments and retries keep the same sample. Only previewed or generated samples are downloaded and cached. Ref2VA or reference-trained hybrid checkpoints usually suit voice references better; any H3 model remains selectable.</p>
     <div class="controls foley-voice-auth"><label>HF read token <input id="foley-voice-token" type="password" autocomplete="off" spellcheck="false" placeholder="Use existing HF login, or save a token" maxlength="1000"></label><button id="foley-voice-token-save">Save token locally</button><button id="foley-voice-token-forget">Forget saved token</button></div><p class="hint">Stored on this ComfyUI machine only, outside the dataset. Never saved in browser drafts, prompts or uploads.</p></details></div>
     <details id="foley-timing-panel"><summary>Original speech &amp; timing</summary>
-    <div class="controls"><button id="foley-transcribe">Extract original speech</button><label>Speech model <select id="foley-speech_model"><option value="small">Small · faster</option><option value="medium">Medium</option><option value="large-v3">Large v3</option><option value="large-v3-turbo">Large v3 Turbo</option></select></label><label>Language <input id="foley-speech_language" maxlength="3" placeholder="auto" title="Language code, e.g. en, fr, ja; blank detects it"></label><label>Detection <select id="foley-speech_detection"><option value="detailed">Detailed · recover short words</option><option value="standard">Standard · faster</option></select></label></div>
+    <div class="controls"><button id="foley-transcribe">Extract original speech</button><label>Speech model <select id="foley-speech_model"><option value="small">Small · faster</option><option value="medium">Medium</option><option value="large-v3">Large v3</option><option value="large-v3-turbo">Large v3 Turbo</option></select></label><label>Device <select id="foley-speech_device"><option value="cuda">GPU · FP16</option><option value="cpu">CPU · int8</option></select></label><label>GPU batch <input id="foley-speech_batch_size" type="number" min="1" max="32" value="4" title="Audio windows decoded together. 1 uses sequential decoding; CPU always uses 1."></label><label>Language <input id="foley-speech_language" maxlength="3" placeholder="auto" title="Language code, e.g. en, fr, ja; blank detects it"></label><label>Detection <select id="foley-speech_detection"><option value="detailed">Detailed · recover short words</option><option value="standard">Standard · faster</option></select></label></div>
     <p id="foley-speech-detection-hint" class="hint">Detailed checks short overlapping audio windows for missed words. Review added words and timing before use. Reads locally; first use may download model weights. Timings are cached per model, language and detection mode.</p>
     <p id="foley-timing-status" class="hint"></p><details id="foley-transcript" hidden open><summary>Recognized words</summary><div id="foley-transcript-lines"></div></details>
     <div class="controls"><button id="foley-timing-use">Use these timings</button><label><input id="foley-timing-enabled" type="checkbox"> Use timed dialogue</label></div>
@@ -128,7 +129,7 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
     const emptyDialogue=()=>({enabled:false,timing_id:'',wording:'original',match_delivery:true,rewrite:'',lines:[]});
     let formMode='foley',promptContext={mode:'foley',speech:''},dialogue=emptyDialogue(),speechPreview=null,pendingDelete=null;
     let profiles=null,canAutoProfile=false,promptNeedsReview=false,voiceLibrary=null;
-    const fields=['enable_thinking','base_url','llm_model','fallback_enabled','force_local','fallback_base_url','fallback_model','model','lora','lora_strength','clip','video_vae','audio_vae','megapixels','preview_megapixels','steps','seed','segment_seconds','speech_model','speech_language','speech_detection','kitchen_attention','voice_reference','voice_id','community_examples','civitai_examples','lora_manager_url'];
+    const fields=['enable_thinking','base_url','llm_model','fallback_enabled','force_local','fallback_base_url','fallback_model','model','lora','lora_strength','clip','video_vae','audio_vae','megapixels','preview_megapixels','steps','seed','segment_seconds','speech_model','speech_device','speech_batch_size','speech_language','speech_detection','kitchen_attention','voice_reference','voice_id','community_examples','civitai_examples','lora_manager_url'];
     const promptProfiles=bindProfiles($,()=>{dirty=true;remember();controls();});
     const kitchenKey=`s3f-foley-kitchen:${folder}`;
     let kitchenPreference=null;
@@ -151,7 +152,7 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
         const takes=value?.takes.filter(t=>t.compatible)||[],index=takes.findIndex(t=>t.id===id);
         return index<0?'Unavailable take':`Take ${index+1} · ${modeLabel(takes[index].mode)}`+(takes[index].voice?' · '+takes[index].voice.name:'');
     }
-    function draft(){return {mode:$('mode').value,profile_id:$('profile').value||null,speech:$('speech').value,dialogue:structuredClone(dialogue),prompt_context:promptContext,prompt_needs_review:promptNeedsReview,instruction:$('instruction').value,prompt:$('prompt').value,settings:Object.fromEntries(fields.map(k=>[k,$(k).type==='checkbox'?$(k).checked:['megapixels','preview_megapixels','steps','seed','lora_strength','segment_seconds'].includes(k)?Number($(k).value):$(k).value]))};}
+    function draft(){return {mode:$('mode').value,profile_id:$('profile').value||null,speech:$('speech').value,dialogue:structuredClone(dialogue),prompt_context:promptContext,prompt_needs_review:promptNeedsReview,instruction:$('instruction').value,prompt:$('prompt').value,settings:Object.fromEntries(fields.map(k=>[k,$(k).type==='checkbox'?$(k).checked:['megapixels','preview_megapixels','steps','seed','lora_strength','segment_seconds','speech_batch_size'].includes(k)?Number($(k).value):$(k).value]))};}
     function remember(){if(clip&&dirty)try{localStorage.setItem(`s3f-foley:${folder}:${clip}`,JSON.stringify(draft()));}catch{}}
     function profileChoices(){
         const selected=$('profile').value,options=[['','Choose a saved profile'],...(profiles?.items||[]).map(p=>[p.id,p.name])],signature=JSON.stringify(options);
@@ -442,7 +443,7 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
                 if(form)$(key).checked=kitchenPreference??form.settings?.[key]??incoming.settings[key]??false;
                 continue;
             }
-            const selected=form?String(form.settings?.[key]??incoming.settings[key]??(key==='lora_manager_url'?'http://127.0.0.1:8189':key==='fallback_base_url'?'http://127.0.0.1:8002/v1':key==='lora_strength'?1:key==='segment_seconds'?8:key==='preview_megapixels'?.3:key==='speech_model'?'small':key==='speech_detection'?'detailed':key==='voice_reference'?'random':'')):$(key).value;
+            const selected=form?String(form.settings?.[key]??incoming.settings[key]??(key==='lora_manager_url'?'http://127.0.0.1:8189':key==='fallback_base_url'?'http://127.0.0.1:8002/v1':key==='lora_strength'?1:key==='segment_seconds'?8:key==='preview_megapixels'?.3:key==='speech_model'?'small':key==='speech_device'?'cuda':key==='speech_batch_size'?4:key==='speech_detection'?'detailed':key==='voice_reference'?'random':'')):$(key).value;
             if(key==='voice_id'){voiceChoices(selected);continue;}
             if(key==='lora'){loraChoices(selected);continue;}
             if(['megapixels','preview_megapixels'].includes(key)&&selected&&!Array.from($(key).options).some(option=>option.value===selected))$(key).add(new Option(Number(selected)===0?'Source size':`${selected} MP`,selected));
@@ -614,13 +615,14 @@ export function folderFoley({folder, videos, changed, categories=()=>[]}) {
     root.ontoggle=()=>{if(root.open){void poll();preview();}else{preview();stopVoicePreview();}};
     timer=setInterval(()=>void poll(),2500);
     window.addEventListener('pagehide',()=>{remember();clearInterval(timer);for(const record of overlays.values())record.cleanup(false);previewCleanup?.(false);});
-    return {render(entry,available,locked){
+    return {preload(id,data){if(data){preparedClips.set(id,data);while(preparedClips.size>4)preparedClips.delete(preparedClips.keys().next().value);}},render(entry,available,locked){
         supported=available;blocked=locked;root.hidden=!entry;
         const changedCategory=categoryTake!==entry?.playback_foley;categoryTake=entry?.playback_foley;
         const names=categories(),signature=JSON.stringify(names);
         if($('category-options').dataset.signature!==signature){$('category-options').replaceChildren(...names.map(name=>new Option(name,name)));$('category-options').dataset.signature=signature;}
         if(clip!==entry?.id){remember();stopVoicePreview();$('voice-search').value='';$('lora-search').value='';$('voice-token').value='';generation++;clip=entry?.id;value=null;dirty=false;canAutoProfile=false;promptNeedsReview=false;dialogue=emptyDialogue();$('profile-status').hidden=true;speechPreview?.abort();speechPreview=null;$('transcript').hidden=true;$('transcript-lines').replaceChildren();$('transcript-lines').dataset.timing='';$('timing-status').textContent='';$('dialogue-lines').replaceChildren();$('dialogue-lines').dataset.signature='';$('category').value='';previewCleanup?.(false);previewCleanup=null;$('video').pause();$('video').removeAttribute('src');$('video').load();$('takes').replaceChildren(new Option('Original soundtrack',''));$('takes').dataset.signature='';void poll();}
         else if(changedCategory&&value){$('takes').value=categoryTake||entry?.foley||'';preview();}
+        if(clip&&!value&&preparedClips.has(clip)){const prepared=preparedClips.get(clip);preparedClips.delete(clip);show(prepared,true);}
         playback(entry);controls();
         if(entry&&!supported)message('Restart ComfyUI to enable Foley generation.');
     }};

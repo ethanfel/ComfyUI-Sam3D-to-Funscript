@@ -2,7 +2,7 @@
 
 Open **Folder Processing Timeline**, set the library folder and enable **include_subfolders**, then run **prepare** once. Open its workspace and choose the **Civitai browser** tab. Use the top-level library folder if you want all of its profiles and categories included.
 
-The [Tampermonkey library companion](../tampermonkey/README.md) adds queue, category and saved-status controls to Civitai's own website. It connects to this same library and processing queue. Install it from `/sam3d_funscript/civitai-companion.user.js` on your ComfyUI server after restarting with the updated node pack. The companion saves selections to the queue; start processing, review drafts and approve funscripts in the Folder workspace.
+The [Tampermonkey companion](../tampermonkey/README.md) adds queue, categories, saved-status controls, hover sound, gallery shortcuts and numbered series on Civitai's website. In the Docker deployment it follows Motion Workspace’s active library, including controller processing jobs, without an open ComfyUI tab. Install from `/sam3d_funscript/civitai-companion.user.js` on the app server. Old worker addresses that forward to the app migrate automatically and retain selections for the same library. An unmigrated node pack still uses the prepared Folder Processing Timeline node in an open ComfyUI tab. The companion saves queue entries and labels; downloading, processing and approval stay in the workspace.
 
 ## Existing downloads
 
@@ -89,7 +89,7 @@ Ratings, notes, script versions, locks, and clip identity are retained when a te
 
 ## Processing queue
 
-Select cards, check the clip names in the selection strip, and click **Add selected to queue**. This saves the selection without starting work. **Start queue** submits a ComfyUI job that downloads missing videos and generates draft funscripts one clip at a time. Existing local copies are reused; existing scripts and completed drafts are kept.
+Select cards, check the clip names in the selection strip, and click **Add selected to queue**. This saves the selection without starting work. **Start processing** submits a ComfyUI job that downloads missing videos and generates draft funscripts one clip at a time. Existing local copies are reused; existing scripts and completed drafts are kept.
 
 The queue shows **Waiting**, **Downloading**, **Generating funscript**, **Ready for review**, and failures. Add more clips while it runs, use **Do next** to prioritize a waiting clip, or **Remove** to take an inactive clip out of the queue without deleting its files. **Pause after current clip** keeps completed work and the remaining list. **Retry** puts a failed, deferred, or interrupted clip back into the waiting list. A clip open in another editor is deferred to protect its edits.
 
@@ -100,6 +100,22 @@ Each saved queue change also commits a recovery copy in ComfyUI's local `user/sa
 Choose **Review ready clips**, or **Review** on one queue row, to inspect and refine drafts. Approval remains separate: processing does not automatically approve clips or sort them into categories. **Clear finished** removes completed queue rows and keeps their files and scripts.
 
 Review opens the exact selected copy and switches completed results to the embedded **Motion Studio** tab. It refreshes saved draft status and an already-loaded editor before review, so a completed queue job does not require reprocessing. The previous video stays hidden while the requested clip opens. If opening fails, use **Retry opening clip**; if the copy moved or changed, refresh the browser and select its current copy. A generated, unapproved result is labelled **Draft ready for review**; approval writes the final `.funscript` files beside the video.
+
+**Download missing clips** downloads only waiting entries whose files are missing,
+without starting inference. It runs on the server even when the workspace closes.
+Already-local waiting entries are skipped without showing a new download. Each
+completed download keeps its place as **Downloaded · waiting for processing**.
+Use **Categories → Refresh library**
+to prepare speech and classify those clips before generating funscripts.
+**Pause after current download** stops after the current file; choose **Download
+missing clips** again to continue. Failed downloads have **Retry**, and other clips
+continue. **Start processing** later reuses the downloaded files. Pause a running
+processing pass before starting this download pass. Queue order, destinations,
+approvals, and existing scripts are preserved. Restart ComfyUI after installing
+this feature, then refresh the workspace.
+
+The Navigation selector shares the selection toolbar. Page navigation controls
+appear only in Pages mode.
 
 **Download only** still downloads the selected clips without inference; keep the workspace open for this separate download-only action. **Review clip** can also download and auto-process a single clip directly.
 

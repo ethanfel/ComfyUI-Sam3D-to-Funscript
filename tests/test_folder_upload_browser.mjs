@@ -15,6 +15,12 @@ const server=http.createServer(async(req,res)=>{
  let body='';for await(const part of req)body+=part;body=JSON.parse(body);const action=url.pathname.split('/').at(-1);calls.push({action,body});
  if(action==='dataset_upload'){
   if(failUpload){res.statusCode=409;return send('Simulated upload failure','text/plain');}
+  if(body.cleanup){
+   state={...state,job:{stage:body.cleanup==='apply'?'cleaned':'cleanup_ready',cleanup:body.cleanup,repo:body.repo,
+    result:{token:'c'.repeat(64),files:['missing-index.json'],missing:[{kind:'public',name:'Civitai 123'}],public_clips:1,media_files:0,protected_media:0,deleted_files:1,
+     ...(body.cleanup==='apply'?{commit:'cleanup-commit',video_index:'bundles/'+'d'.repeat(32)+'.s3fenc'}:{})}}};
+   return send(state);
+  }
   const job={stage:body.simulate?'simulated':'complete',repo:body.repo,started_at:new Date().toISOString(),finished_at:new Date().toISOString(),encrypted:body.encrypted===true,videos:body.videos===true,result:body.videos?{video_files:3,checked:3,uploaded:body.simulate?0:2,unchanged:body.simulate?0:1,commit:'test-commit',video_index:'bundles/'+'a'.repeat(32)+'.s3fenc'}:{videos:1,variants:1,scripts:1}};
   if(body.include_videos)Object.assign(job,{combined:true,videos:true,phase:'videos',script_result:{videos:1,uploaded_files:1,unchanged_files:5},result:{video_files:3,checked:3,uploaded:0,unchanged:3,commit:'combined-commit'}});
   state={...state,job,last_upload:body.simulate?state.last_upload:job};
@@ -99,6 +105,22 @@ try{
  await choose('mode','encrypted');await choose('category','Example');await submit(false);
  const secretSync=calls.filter(c=>c.action==='dataset_upload').at(-1).body;
  assert.equal(secretSync.encrypted,true);assert.equal(secretSync.include_videos,true);assert.equal(secretSync.category,'Example');
+ state={...state,dataset_cleanup:true};await click('refresh');await until(()=>inspect(`!document.getElementById('dataset-cleanup').hidden`),'cleanup supported');
+ await click('more');const savesBeforeCleanup=await inspect('window.saves');
+ assert.equal(await inspect(`document.getElementById('dataset-cleanup-apply').hidden`),true,'Removal requires a preview');
+ await click('cleanup-preview');await until(()=>inspect(`!document.getElementById('dataset-cleanup-apply').disabled`),'cleanup preview');
+ assert.equal(calls.filter(c=>c.action==='dataset_upload').at(-1).body.cleanup,'preview');
+ assert.match(await inspect(`document.getElementById('dataset-cleanup-summary').textContent`),/1 public clip records/);
+ assert.equal(await inspect(`document.getElementById('dataset-cleanup-list').textContent`),'Civitai 123 · public');
+ await type('repo','tester/another');assert.equal(await inspect(`document.getElementById('dataset-cleanup-apply').hidden`),true,'Preview is scoped to its repository');
+ await type('repo','tester/Example');await click('cleanup-apply');
+ await until(()=>inspect(`document.getElementById('dataset-progress').textContent.startsWith('Cleanup complete')`),'cleanup applied');
+ const cleanupRequest=calls.filter(c=>c.action==='dataset_upload').at(-1).body;
+ assert.equal(cleanupRequest.cleanup,'apply');assert.equal(cleanupRequest.cleanup_token,'c'.repeat(64));
+ assert.equal(cleanupRequest.encryption_key,key);assert.equal(Object.hasOwn(cleanupRequest,'include_videos'),false);
+ assert.equal(Object.hasOwn(cleanupRequest,'category'),false,'Cleanup scans the whole library');
+ assert.equal(await inspect('window.saves'),savesBeforeCleanup,'Cleanup does not save or alter local edits');
+ assert.match(await inspect(`document.getElementById('dataset-video-index').href`),/\/resolve\/cleanup-commit\/bundles\/d{32}\.s3fenc\?download=true$/,'Index download follows the cleaned catalog');
  await choose('mode','encrypted');assert.equal(await value('key'),key,'Public mode does not discard the session key');
  await go();await configure();assert.equal(await value('key'),key,'Workspace refresh restores the confirmed key');assert.equal(await value('key-confirm'),key);
  await go('?folder='+other);await configure();assert.equal(await value('key'),'','Key is scoped to its workspace');

@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from .motion_app.runtime import output_root as workspace_output_root
 import re
 
 import folder_paths
@@ -43,7 +44,7 @@ def motion_editor_session(workflow, node_id, timeline_session):
     return hashlib.sha256(f"{timeline_session}:motion".encode()).hexdigest()[:32]
 
 
-def publish_motion(project, session, output_root, timeline_state=None, *, preserve_main=False):
+def publish_motion(project, session, output_root, timeline_state=None, *, preserve_main=False, select_best=False):
     if timeline_state is not None:
         metadata = project["metadata"]
         metadata.setdefault("processing_timeline", {})["session"] = timeline_state["session"]
@@ -55,6 +56,9 @@ def publish_motion(project, session, output_root, timeline_state=None, *, preser
     for main in project.get("timeline", {}).get("main", {}).values():
         if not main.get("edited"):
             main["processing_generated"] = True
+    if select_best:
+        from .sam3d_funscript.draft_quality import reselect_main
+        project = reselect_main(project) or project
     path, _ = EditorStore(output_root).export(session, project, lambda data: export_project(data, output_root, "timeline"), preserve_main=preserve_main)
     return path
 
@@ -80,7 +84,7 @@ class S3F_ProcessingTimeline:
             "sample_fps": ("FLOAT", {"default": 0, "min": 0, "max": 120, "step": 1, "tooltip": "0 analyzes every source frame. Original timestamps are retained."}),
             "batch_size": ("INT", {"default": 8, "min": 1, "max": 128}),
             "tracker_model": (folder_paths.get_filename_list("cotracker") or ["cotracker3_scaled_online.pth"],),
-            "operation": (["prepare", "automatic", "all", "selected", "unfinished", "detect_cuts", "stabilize", "propagate_mask", "extract_anchors", "preview_anchor", "seed_mask"], {"default": "prepare", "tooltip": "Automatic fills uncovered scenes with person crops and four anchor candidates. Prepare opens/restores the editor. Stabilize runs without SAM3D."}),
+            "operation": (["prepare", "automatic", "all", "selected", "unfinished", "detect_cuts", "stabilize", "propagate_mask", "extract_anchors", "preview_anchor", "seed_mask", "auto_target"], {"default": "prepare", "tooltip": "Automatic fills uncovered scenes with person crops and four anchor candidates. Prepare opens/restores the editor. Stabilize runs without SAM3D."}),
             "plan_json": ("STRING", {"default": "{}", "multiline": True, "tooltip": "The timeline editor saves its source-bound regions and revision here. Blank or {} reuses the saved plan; a new session starts with a full-video region."}),
             "use_cache": ("BOOLEAN", {"default": True}),
         }, "optional": {"mask_video": ("VIDEO", {"tooltip": "Optional person mask matching the original video. Used by tracking regions."}),
@@ -105,7 +109,7 @@ class S3F_ProcessingTimeline:
         from server import PromptServer
         from .sam3d_funscript.processing_timeline import run_timeline, parse_plan
 
-        if operation not in ("prepare", "automatic", "all", "selected", "unfinished", "detect_cuts", "stabilize", "propagate_mask", "extract_anchors", "preview_anchor", "seed_mask"):
+        if operation not in ("prepare", "automatic", "all", "selected", "unfinished", "detect_cuts", "stabilize", "propagate_mask", "extract_anchors", "preview_anchor", "seed_mask", "auto_target"):
             raise ValueError("Unknown timeline processing operation")
         submitted = parse_plan(plan_json)
         path, start, duration = video_input_range(video)
@@ -115,7 +119,7 @@ class S3F_ProcessingTimeline:
         session = node.get("properties", {}).get("s3f_timeline_session")
         if not session:
             session = hashlib.sha256(f"{info['source_id']}:{unique_id}".encode()).hexdigest()[:32]
-        output_root = Path(folder_paths.get_output_directory()) / "sam3d_funscript"
+        output_root = workspace_output_root(folder_paths)
         store = ProcessingStore(output_root / "processing")
         prior = store.read(session)
         if operation != "prepare" and prior and isinstance(submitted, dict) and "revision" in submitted:
@@ -145,11 +149,14 @@ class S3F_ProcessingTimeline:
                 options = submitted.get('automatic_options', {})
                 if not isinstance(options, dict): raise ValueError('Invalid automatic mode options')
                 stabilization_mode = options.get('stabilization', 'prepared_masks')
+                if options.get('method') == 'cotracker': stabilization_mode = 'existing'
                 if stabilization_mode not in ('prepared_masks', 'existing'):
                     raise ValueError('Invalid automatic stabilization mode')
                 plan, automatic_report = prepare_automatic(info, state['plan'], cuts, store.directory(session),
                     replace_default=not state.get('report') and (state.get('editor_only') or not state.get('project_path')),
                     people_mode=options.get('people', 'all'), confidence=options.get('confidence', .4), min_track_confidence=options.get('min_track_confidence', .45), use_cache=use_cache, progress=auto_progress,
+                    vision_fallback=options.get('vision_fallback', True),
+                    method=options.get('method', 'sam3d'),
                     interrupt=throw_exception_if_processing_interrupted)
                 if options.get('folder_preset'):
                     from .sam3d_funscript.folder_review import apply_preset
@@ -174,6 +181,14 @@ class S3F_ProcessingTimeline:
             # available to the assembly but are not newly processed by this pass.
             submitted['processing_scope'] = {'kind': 'regions', 'ids': [r['id'] for r in state['plan']['tracking'] if r.get('automatic') and r['enabled']]}
             operation = 'selected' if submitted['processing_scope']['ids'] else 'prepare'
+        if operation == 'auto_target':
+            from .sam3d_funscript.image_target import suggest_target
+            suggestion = suggest_target(info, state['plan'], submitted.get('image_target'), store.directory(session),
+                use_cache=use_cache, interrupt=throw_exception_if_processing_interrupted,
+                progress=lambda text: PromptServer.instance.send_sync('s3f_timeline_progress', {'session': session, 'stage': 'image_target', 'text': text}))
+            return {'ui': {'s3f_timeline': [session], 's3f_timeline_status': ['Target suggestion ready' if suggestion['target'] else 'No clear target found · previous marks kept'],
+                           's3f_image_target': [suggestion], 's3f_timeline_project': [state.get('project')]},
+                    'result': (ExecutionBlocker(None), str(store.directory(session) / 'timeline.json'))}
         if operation == 'seed_mask':
             from .sam3d_funscript.mask_seed import seed_mask
             seed = seed_mask(info, state['plan'], submitted.get('mask_seed'), store.directory(session),
@@ -272,14 +287,26 @@ class S3F_ProcessingTimeline:
                     last_stage = marker
 
             try:
+                from .sam3d_funscript.image_target import library_context, prepare_targets
+                vision_context = lambda: library_context(info, output_root, submitted.get('vision_context', {}))
+                prepared = prepare_targets(info, plan, store.directory(session), operation, vision_context,
+                    use_cache=use_cache, interrupt=throw_exception_if_processing_interrupted,
+                    progress=lambda text: progress({'stage': 'image_target', 'text': text}))
+                if prepared != plan:
+                    # Keep the editor's selection; processing may use a temporary scope.
+                    saved_plan = {**state['plan'], 'tracking': prepared['tracking']}
+                    state = store.save(session, revision, saved_plan)
+                    revision, plan = state['revision'], prepared
                 result, report = run_timeline(info, plan, store.directory(session), model_file,
                     sample_fps=sample_fps, batch_size=batch_size, checkpoint=checkpoint,
                     operation=operation, use_cache=use_cache,
                     mask_video_range=video_input_range(mask_video) if mask_video is not None else None,
                     **({'stabilization_errors': stabilization_errors} if stabilization_errors else {}),
                     **({'stabilization_reviews': stabilization_reviews} if stabilization_reviews else {}),
+                    vision_context=vision_context,
                     progress=progress, interrupt=throw_exception_if_processing_interrupted)
-                result_path = publish_motion(result, editor_session, output_root, store.read(session), preserve_main=submitted.get("preserve_main") is True) if result is not None else None
+                result_path = publish_motion(result, editor_session, output_root, store.read(session),
+                    preserve_main=submitted.get("preserve_main") is True, select_best=submitted.get('select_best') is True) if result is not None else None
                 state = store.finish(session, revision, report, result_path)
             except (Exception, InterruptProcessingException) as error:
                 message = str(error) or ("Processing cancelled; completed chunks are kept." if isinstance(error, InterruptProcessingException) else type(error).__name__)
@@ -334,11 +361,14 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
         return inputs
 
     def run(self, folder_path, model_file, include_subfolders=True, video_name='', operation='prepare', **kwargs):
+        from .motion_app.worker_proxy import require_controller
+        if self.LIBRARY_KIND != 'h3':
+            require_controller()
         import copy
         from comfy_execution.graph import ExecutionBlocker
         from comfy_api.latest._input_impl.video_types import VideoFromFile
         from .sam3d_funscript.folder_store import FolderStore
-        folders = FolderStore(Path(folder_paths.get_output_directory()) / 'sam3d_funscript')
+        folders = FolderStore(workspace_output_root(folder_paths))
         listing = folders.prepare(folder_path, include_subfolders, kind=self.LIBRARY_KIND)
         from .sam3d_funscript.processing_timeline import parse_plan
         submitted = parse_plan(kwargs.get('plan_json', '{}'))
@@ -371,9 +401,12 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
             if not isinstance(batch, dict): raise ValueError('Invalid folder batch')
             if kwargs.get('mask_video') is not None: raise ValueError('Prepare masks separately for each clip; disconnect the shared mask before bulk processing.')
             from .sam3d_funscript.folder_review import preflight
+            from .sam3d_funscript.folder_queue import FolderQueue
+            queue = FolderQueue(folders.root) if queued else None
+            method = queue.read(listing['folder']).get('automatic_method', 'sam3d') if queued else 'sam3d'
             reprocess = not queued and batch.get('reprocess') is True
             needs_tracker = not queued and folders.needs_tracker(listing['folder'],batch.get('subfolder',''),batch.get('retry_failed') is True,batch.get('clip_ids'),reprocess=reprocess)
-            checks = preflight({'model_file':model_file,'tracker_model':kwargs.get('tracker_model','cotracker3_scaled_online.pth')},needs_tracker=needs_tracker)
+            checks = preflight({'model_file':model_file,'tracker_model':kwargs.get('tracker_model','cotracker3_scaled_online.pth')},needs_tracker=needs_tracker, automatic_method=method)
             if not checks['ok']:
                 message='Batch preflight failed: '+'; '.join(checks['errors'])
                 if queued:
@@ -381,10 +414,20 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
                     FolderQueue(folders.root).failed_start(listing['folder'],batch.get('ticket'),message)
                 raise ValueError(message)
             def process(entry):
+                adding = entry.get('_queue_task') == 'add_cotracker'
                 current = folders.open(listing['folder'], entry['id'])
-                if queued and (folders.plans.read(current['timeline']) or {}).get('plan',{}).get('stabilization'):
-                    checks=preflight({'model_file':model_file,'tracker_model':kwargs.get('tracker_model','cotracker3_scaled_online.pth')},needs_tracker=True)
+                current_method = 'cotracker' if adding else queue.read(listing['folder']).get('automatic_method', 'sam3d') if queued else 'sam3d'
+                if queued:
+                    stabilization = bool((folders.plans.read(current['timeline']) or {}).get('plan',{}).get('stabilization'))
+                    checks=preflight({'model_file':model_file,'tracker_model':kwargs.get('tracker_model','cotracker3_scaled_online.pth')},needs_tracker=stabilization and current_method!='cotracker',automatic_method=current_method)
                     if not checks['ok']:raise ValueError('; '.join(checks['errors']))
+                if queued and current_method == 'cotracker' and kwargs.get('use_cache', True):
+                    from .sam3d_funscript.queue_vision import prefetch_scenes
+                    upcoming = [item['clip'] for item in queue.read(listing['folder'])['items'] if item['state']=='waiting' and item.get('clip')][:3]
+                    by_id = {entry['id']: entry for entry in listing['entries']}
+                    prefetch_scenes(folders, listing['folder'], [current, *(by_id[c] for c in upcoming if c in by_id)],
+                        kwargs.get('cut_sensitivity', 'normal'), throw_exception_if_processing_interrupted,
+                        lambda text: PromptServer.instance.send_sync('s3f_timeline_progress', {'session': current['timeline'], 'stage': 'vision_fallback', 'text': text}))
                 options = copy.deepcopy(kwargs)
                 extra = options['extra_pnginfo'] = options.get('extra_pnginfo') or {}
                 nodes = extra.setdefault('workflow', {}).setdefault('nodes', [])
@@ -392,8 +435,17 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
                 if node is None:
                     node = {'id': options.get('unique_id'), 'type': type(self).__name__}; nodes.append(node)
                 node.setdefault('properties', {})['s3f_timeline_session'] = current['timeline']
-                options['plan_json'] = '{}'
+                options['plan_json'] = json.dumps({'plan': {}, 'automatic_options': {'method': current_method}})
                 operation = 'automatic'
+                if adding:
+                    editor = folders.editors.read(current['editor_session'])
+                    if editor:
+                        folders.save_version(listing['folder'], current['id'], 'Before CoTracker comparison', project=editor['project'])
+                    manual = bool(editor and any(lane.get('edited') or lane.get('locked') or not lane.get('processing_generated')
+                        for lane in editor['project']['timeline']['main'].values()))
+                    options['plan_json'] = json.dumps({'plan': {}, 'automatic_options': {'method': current_method},
+                        'select_best': True, 'preserve_main': manual or bool(current.get('audio_sync'))})
+                    options['use_cache'] = True
                 if reprocess:
                     editor = folders.editors.read(current['editor_session'])
                     if editor: folders.save_version(listing['folder'], current['id'], 'Before bulk reprocess', project=editor['project'])
@@ -404,10 +456,13 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
                 result = self.run(folder_path, model_file, include_subfolders, current['name'], operation, **options)
                 state = folders.plans.read(current['timeline'])
                 errors = [job.get('error', 'Processing failed') for job in (state.get('report') or {}).get('jobs', []) if job.get('state') == 'error']
+                if adding:
+                    errors.extend(row['vision_fallback']['reason'] for row in (state.get('report') or {}).get('regions', [])
+                        if row.get('vision_fallback', {}).get('status') == 'error' and row.get('sam3d_recovery',{}).get('status')!='selected')
                 if errors or state.get('editor_only') or not state.get('project_path'):
                     raise ValueError('; '.join(errors[:3]) or 'No motion was generated. Review this clip manually.')
                 editor=folders.editors.read(current['editor_session'])
-                if editor and not reprocess:folders.save_version(listing['folder'],current['id'],'Automatic draft',project=editor['project'])
+                if editor and not reprocess:folders.save_version(listing['folder'],current['id'],'CoTracker comparison' if adding else 'Automatic draft',project=editor['project'])
                 return result
             progress=lambda event: PromptServer.instance.send_sync('s3f_folder_progress', {'folder': listing['folder'], **event})
             if queued:
@@ -445,6 +500,14 @@ class S3F_FolderTimeline(S3F_ProcessingTimeline):
             kwargs['plan_json'] = '{}'
         properties['s3f_timeline_session'] = entry['timeline']
         entry = folders.open(listing['folder'], entry['id'])
+        if operation in ('automatic', 'all', 'selected', 'unfinished', 'extract_anchors'):
+            submitted['vision_context'] = {'folder': listing['folder'], 'clip': entry['id']}
+            kwargs['plan_json'] = json.dumps(submitted)
+        if operation == 'auto_target':
+            request = submitted.get('image_target')
+            if not isinstance(request, dict): raise ValueError('Choose an image-motion region for target placement.')
+            submitted['image_target'] = {**request, 'folder': listing['folder'], 'clip': entry['id']}
+            kwargs['plan_json'] = json.dumps(submitted)
         if operation=='automatic':
             if self.LIBRARY_KIND == 'h3':
                 from .sam3d_funscript.h3_project import preset as h3_preset

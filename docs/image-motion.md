@@ -7,16 +7,33 @@ source in Motion Studio. It does not estimate depth or invent torso rotation.
 ## Use it
 
 1. In **Timeline**, select or add a tracking region inside one shot.
-2. Open **Region settings → Tracking → Image motion**.
-3. Pause on a clear original frame. Choose **Target region · drag** or **Target
-   point · click**, then mark the preview. A small textured region on one surface
-   usually gives more evidence than one point. The reference can be in the middle
-   of the region; tracking runs in both directions.
-4. Optionally mark a **Reference region** on that same frame. Use a stationary
-   background patch to remove camera translation, or another moving surface to
-   measure their relative movement. **Go to reference** returns to that frame.
-5. Choose the measurement and process the selected region. Review the curve and
-   target trail in **Motion Studio**, then copy the wanted range to Main.
+2. In **Region settings**, choose **CoTracker · image motion**. Its point controls
+   sit at the top of the inspector, including when correcting an automatic scene.
+3. Pause on a clear original frame. Click **1 · Target**, then click the
+   preview. The tool advances to reference placement. **More tools** also offers
+   dragged target/reference regions for textured surfaces.
+4. Optionally click a second point on the same frame. Two marks automatically
+   choose **Distance to reference**. Without a reference, choose vertical,
+   horizontal or dominant direction. **Remove reference** restores the preceding
+   single-point direction; **Go to marks** returns to the marked frame.
+5. Click **Track region** beside the point buttons. Manual marks switch off
+   automatic target replacement for this region. Review the curve in
+   **Motion Studio**, then copy the wanted range to Main.
+
+**Repair gaps** in the source row replaces flat holds caused by recorded tracking
+loss with an estimate from adjacent motion, without rerunning the tracker.
+Rhythm fitting stays next to the gap so distant changes of pace or amplitude do
+not take over. When there are too few complete cycles, gaps up to 800 ms can use
+a bounded bridge based on clean entry/exit velocities and support on both sides.
+It repairs complete gaps inside the selected range, or the whole source if no
+range is selected. **Select range** includes every gap in that source.
+Observed holds, existing patterns and edits inside gaps are kept. Repairs do not
+cross scene cuts or use other estimated sections as evidence; gaps longer than
+three seconds or two surrounding cycles are left unchanged, as are gaps without
+enough repeating context or reliable local motion. Review the **Gaps repaired · Review** result, then copy
+it to Main. **Undo** restores the previous curve; saved repairs can also be removed
+under **Fill gaps & generate patterns → Applied patterns**. Original tracking-loss
+shading stays visible because a repair is estimated motion, not recovered tracking.
 
 | Measurement | Meaning |
 | --- | --- |
@@ -52,21 +69,24 @@ changes the selected interval.
 ## Level drifting or uneven strokes
 
 In **Motion Studio**, select the source curve and mark a range (or choose
-**Whole curve**). Open **Normalize strokes & remove drift** just below
-the source curve. Choose **Level stroke heights**, then
-**Preview normalization → Apply normalization** to level repeated highs and lows
+**Whole curve**). The **Curve cleanup** bar is always visible just below
+the source curve. Use **Preview normalization → Apply normalization** to level repeated highs and lows
 into the chosen output range without re-running tracking.
 Stroke timing, shape and holds are retained; range edges stay connected and cuts
 and tracking gaps are handled separately. Lower **Strength** to retain some of
 the original height variation. **Minimum stroke** ignores small tracking jitters.
 
-Choose **Remove slow drift** to recenter repeated motion around 50 while retaining
+Use **Preview drift removal → Apply drift removal** to recenter repeated motion around 50 while retaining
 differences in stroke size. It estimates the baseline between neighbouring peaks
 and troughs and needs at least two highs and two lows within an uninterrupted
 section. **Strength** controls how much drift is removed. Preview it on the source
 curve, apply it, then copy the wanted selection to Main. Holds and timestamps stay
 fixed; incomplete strokes at range edges remain connected to the existing curve.
 This is a curve correction, not a new tracking pass or proof of camera movement.
+
+Both preview buttons share scope, strength and **Settings**. These preferences
+and the Settings disclosure are remembered in this browser across clips and reloads.
+The **Beats** heading also collapses its lane and remembers that choice.
 
 The gold preview does not alter the draft. Apply edits only the selected curve;
 **Undo** restores it. Copy the wanted source selection to Main when ready.
@@ -112,6 +132,13 @@ direction. This uses their median velocity, so one unusually large step does not
 control the curve. Direction reversals, stationary samples, insufficient context
 and excessive overshoot still leave the gap held. Updated curve conversion reuses
 the cached trajectories when you process the selected region with **use_cache**.
+
+If these methods cannot bridge a gap, Repeat retries the periodic fit with
+progressively shorter context on each side (3 seconds down to 500 ms). This keeps
+a distant change of pace from hiding a locally consistent rhythm. Each fit still
+needs sufficient original observations and cycle coverage on both sides, and the
+two sides must agree. It does not relax the fit thresholds or use reconstructed
+samples as evidence. Previously accepted bridges remain unchanged.
 
 The default maximum is 1,500 ms, also limited to 1.5 estimated cycles for the
 periodic fit or 0.65 cycles for the local turn. Abrupt changes, noisy or dissimilar

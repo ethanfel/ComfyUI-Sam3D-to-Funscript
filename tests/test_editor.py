@@ -1,8 +1,10 @@
 import copy
+import errno
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from test_core import fixture
 from sam3d_funscript.core import build_project, default_config, export_project
@@ -11,6 +13,77 @@ from sam3d_funscript.editor import initialize, merge_projects, EditorStore, Conf
 
 
 class EditorTests(unittest.TestCase):
+    def test_busy_network_rename_retries_without_losing_the_draft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = EditorStore(directory); session = 'a' * 32
+            store.save(session, self.initial, 0)
+            project = copy.deepcopy(self.initial)
+            project['scripts']['L0']['actions'][0]['pos'] = 17
+            replace = Path.replace; attempts = []
+            def busy_once(source, target):
+                attempts.append(target)
+                if len(attempts) == 1:
+                    target.unlink()  # Observed SMB failure: old name disappears.
+                    raise PermissionError(errno.EACCES, 'File is still open')
+                return replace(source, target)
+            with patch.object(Path, 'replace', busy_once), patch('sam3d_funscript.editor.time.sleep') as sleep:
+                saved = store.save(session, project, 1)
+            self.assertEqual(len(attempts), 2)
+            sleep.assert_called_once_with(.1)
+            self.assertEqual(saved['revision'], 2)
+            self.assertEqual(store.read(session)['project'], project)
+            self.assertFalse(store.path(session).with_suffix('.tmp').exists())
+
+    def test_failed_rename_recovers_on_read_and_accepts_only_identical_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = EditorStore(directory); session = 'a' * 32
+            store.save(session, self.initial, 0)
+            project = copy.deepcopy(self.initial)
+            project['scripts']['L0']['actions'][0]['pos'] = 17
+            def blocked(source, target):
+                target.unlink(missing_ok=True)
+                raise PermissionError(errno.EACCES, 'File is still open')
+            with patch.object(Path, 'replace', blocked), patch('sam3d_funscript.editor.time.sleep') as sleep:
+                with self.assertRaises(PermissionError): store.save(session, project, 1)
+                self.assertEqual(sleep.call_count, 5, 'Retries are bounded')
+            pending = store.path(session).with_suffix('.tmp')
+            self.assertEqual(json.loads(pending.read_text())['project'], project)
+            # A cached stat can still say the missing JSON exists. Open it instead.
+            with patch.object(Path, 'is_file', return_value=True):
+                self.assertEqual(store.readable_path(session), store.path(session))
+            saved = store.read(session)
+            self.assertEqual(saved['revision'], 2)
+            self.assertEqual(saved['project'], project)
+            self.assertEqual(store.save(session, project, 1), saved)
+            changed = copy.deepcopy(project)
+            changed['scripts']['L0']['actions'][0]['pos'] = 29
+            with self.assertRaises(Conflict): store.save(session, changed, 1)
+            with self.assertRaises(Conflict): store.save(session, project, 0)
+            self.assertEqual(store.read(session), saved)
+
+    def test_missing_session_recovers_complete_temp_but_keeps_incomplete_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = EditorStore(directory); session = 'a' * 32
+            state = store.save(session, self.initial, 0)
+            path = store.path(session); temporary = path.with_suffix('.tmp')
+            path.replace(temporary)
+            self.assertEqual(EditorStore(directory).read(session), state)
+            path.unlink(); temporary.write_text('{"revision":2,"project":')
+            with self.assertRaisesRegex(OSError, 'unfinished editor save'): store.read(session)
+            self.assertEqual(temporary.read_text(), '{"revision":2,"project":')
+            self.assertFalse(path.exists())
+            temporary.unlink()
+            self.assertIsNone(store.read(session))
+
+    def test_existing_snapshot_wins_over_uncommitted_temporary_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = EditorStore(directory); session = 'a' * 32
+            state = store.save(session, self.initial, 0)
+            temporary = store.path(session).with_suffix('.tmp')
+            temporary.write_text('{"revision":2')
+            self.assertEqual(store.read(session), state)
+            self.assertEqual(store.readable_path(session), store.path(session))
+
     def test_unbounded_source_survives_saving_and_reprocessing_with_bounded_exports(self):
         project = copy.deepcopy(self.initial)
         track = project['timeline']['tracks'][0]

@@ -95,7 +95,9 @@ class FolderNodeTests(unittest.TestCase):
             result=self.run_node(operation='automatic',plan_json=json.dumps({'folder_batch':{'clip_ids':[entry['id']],'reprocess':True}}))
         options=self.calls[-1][2]
         self.assertEqual(options['operation'],'all');self.assertFalse(options['use_cache'])
-        self.assertEqual(json.loads(options['plan_json']),{'plan':{},'preserve_main':True})
+        submitted=json.loads(options['plan_json'])
+        self.assertEqual({k:v for k,v in submitted.items() if k!='vision_context'},{'plan':{},'preserve_main':True})
+        self.assertEqual(submitted['vision_context'],{'folder':self.folder,'clip':entry['id']})
         self.assertEqual(self.store.plans.read(entry['timeline'])['plan']['tracking'][0]['name'],'Keep my region')
         self.assertEqual(result['ui']['s3f_folder_batch'][0]['failed'],[])
         self.assertTrue(any(v['name']=='Before bulk reprocess' for v in self.store.versions(self.folder,entry['id'])))
@@ -106,6 +108,47 @@ class FolderNodeTests(unittest.TestCase):
             result=self.run_node(operation='automatic',plan_json=json.dumps({'folder_batch':{'clip_ids':[chosen['id']]}}))
         self.assertEqual([Path(call[0]).name for call in self.calls],['b.mp4'])
         self.assertEqual(result['ui']['s3f_folder_batch'][0]['completed'],['sub/b.mp4'])
+
+    def test_queue_cotracker_mode_reaches_each_clip_and_prepares_lookahead(self):
+        queue_module=importlib.import_module(self.node.__package__+'.sam3d_funscript.folder_queue')
+        vision_module=importlib.import_module(self.node.__package__+'.sam3d_funscript.queue_vision')
+        (self.videos/'a.mp4').rename(self.videos/'Neutral_civitai_123_original.mp4')
+        queue=queue_module.FolderQueue(self.store.root)
+        queue.change(self.folder,'add',{'items':[{'id':'123'}]})
+        queue.change(self.folder,'method',{'method':'cotracker'})
+        ticket=queue.start(self.folder)['ticket']
+        with patch.object(vision_module,'prefetch_scenes') as prepare,patch.object(self.node.S3F_ProcessingTimeline,'run',side_effect=self.parent):
+            self.run_node(operation='automatic',plan_json=json.dumps({'folder_queue':{'ticket':ticket}}))
+        prepare.assert_called_once()
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(json.loads(self.calls[0][2]['plan_json'])['automatic_options']['method'],'cotracker')
+        self.assertTrue(all(call.kwargs['automatic_method']=='cotracker' for call in self.preflight.call_args_list))
+        self.assertEqual(queue.read(self.folder)['items'][0]['state'],'ready')
+
+    def test_queue_existing_draft_adds_cotracker_with_recovery_and_best_selection(self):
+        queue_module=importlib.import_module(self.node.__package__+'.sam3d_funscript.folder_queue')
+        vision_module=importlib.import_module(self.node.__package__+'.sam3d_funscript.queue_vision')
+        (self.videos/'a.mp4').rename(self.videos/'Neutral_civitai_123_original.mp4')
+        queue=queue_module.FolderQueue(self.store.root)
+        queue.change(self.folder,'add',{'items':[{'id':'123'}]})
+        entry=self.store.entry(self.folder,queue.read(self.folder)['items'][0]['clip'])[0]
+        self.store.open(self.folder,entry['id'])
+        plan=self.store.plans.read(entry['timeline']);plan['editor_only']=False
+        plan['plan']['tracking'][0]['automatic']=dict(version=1,suggest=True,people=[],review=[])
+        self.store.plans.write(plan)
+        queue.change(self.folder,'method',{'method':'cotracker'})
+        queue.change(self.folder,'include_drafts',{})
+        ticket=queue.start(self.folder)['ticket']
+        with patch.object(vision_module,'prefetch_scenes'),patch.object(self.node.S3F_ProcessingTimeline,'run',side_effect=self.parent):
+            self.run_node(operation='automatic',plan_json=json.dumps({'folder_queue':{'ticket':ticket}}),use_cache=False)
+        options=self.calls[0][2];submitted=json.loads(options['plan_json'])
+        self.assertEqual(submitted['automatic_options']['method'],'cotracker')
+        self.assertEqual(submitted['plan'],{},'Queue options must reuse the saved shot IDs and candidate cache')
+        self.assertTrue(submitted['select_best']);self.assertFalse(submitted['preserve_main'])
+        self.assertTrue(options['use_cache'])
+        names={v['name'] for v in self.store.versions(self.folder,entry['id'])}
+        self.assertIn('Before CoTracker comparison',names);self.assertIn('CoTracker comparison',names)
+        self.assertEqual(queue.read(self.folder)['items'][0]['state'],'ready')
 
     def test_persistent_queue_generates_a_draft_for_only_the_selected_clip(self):
         from test_draft_quality import automatic_draft
@@ -178,7 +221,9 @@ class FolderNodeTests(unittest.TestCase):
         self.assertEqual(batch['completed'],['sub/b.mp4']);self.assertEqual(batch['failed'][0]['name'],'sub/c.mp4')
         self.assertNotIn('s3f_folder_entry',result['ui'],'Background completion must not navigate the review workspace')
         self.assertEqual(self.calls[0][2]['batch_size'],64)
-        self.assertEqual(self.calls[0][2]['plan_json'],'{}')
+        submitted=json.loads(self.calls[0][2]['plan_json'])
+        self.assertEqual(submitted['automatic_options'],{'method':'sam3d'})
+        self.assertEqual(submitted['vision_context']['folder'],self.folder)
         self.assertEqual(len(list(self.videos.rglob('*.funscript'))),1)
         self.assertTrue(self.events)
 

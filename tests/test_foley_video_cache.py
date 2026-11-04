@@ -18,6 +18,8 @@ from sam3d_funscript.foley_media import (
 
 class VideoCacheTests(unittest.TestCase):
     def setUp(self):
+        handoff = patch('sam3d_funscript.vllm_client.offload_for_generation')
+        handoff.start(); self.addCleanup(handoff.stop)
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.source = self.root/'source.mp4'; self.vae = self.root/'video-vae.safetensors'

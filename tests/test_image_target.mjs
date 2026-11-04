@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import {imageTargetSettings} from '../assets/timeline-subject.mjs';
+const info={width:640,height:480},region={start_ms:0,end_ms:5000,image_motion:{backend:'cotracker',signal:'rotation',seed_ms:0,target:[50,60,20,20],reference:[200,300],gap_mode:'hold',max_gap_ms:500,invert:true}};
+const before=structuredClone(region),result={width:640,height:480,at_ms:2000,target:{kind:'hand',point:[100,120]},reference:null};
+const next=imageTargetSettings(region,result,info);
+assert.equal(next.seed_ms,2000);assert.deepEqual(next.target,[100,120]);assert.equal(next.reference,undefined,'Old reference belongs to another frame');
+assert.equal(next.signal,'auto','Point proposals cannot measure regional rotation');assert.equal(next.gap_mode,'hold');assert.equal(next.invert,true);
+assert.deepEqual(region,before,'Proposal must leave the saved input untouched');
+assert.equal(imageTargetSettings(region,{...result,target:null},info),null,'Missing detection keeps existing marks');
+assert.throws(()=>imageTargetSettings(region,{...result,at_ms:5000},info));
+assert.throws(()=>imageTargetSettings(region,{...result,width:320},info));
+assert.throws(()=>imageTargetSettings(region,{...result,target:{point:[NaN,10]}},info));
+assert.throws(()=>imageTargetSettings(region,{...result,reference:{point:[640,20]}},info));
+console.log('Automatic target proposal: seed clock, reference reset, measurement compatibility, uncertain detections and source bounds passed');

@@ -145,3 +145,46 @@ dialog{background:#20313d;color:inherit;border:1px solid #4c6879;border-radius:8
 @media(max-width:750px){.process-options-body{position:static;max-width:none;max-height:none}.process-options{flex-basis:100%}}
 
 #cutImportDialog{width:580px;max-height:85vh;overflow:auto}#cutImportDialog .toolbar{flex-wrap:wrap}#cutImportDialog input[type=text]{width:165px}#cutImportFile{max-width:100%}#cutImportEdits{max-height:200px;overflow:auto;padding-left:28px;font-size:12px}#cutImportEdits li{padding:4px;overflow-wrap:anywhere}#cutImportWarnings{color:#efd59b}#cutImportError{color:#ffb2b2}#cutImportDialog p{line-height:1.5}
+
+/* Region setup uses the panel width; secondary tools remain available on demand. */
+#regionForm{min-width:0}#regionForm .region-identity{margin:0 0 8px}#regionForm .region-identity .grow{flex:1 1 150px}
+.region-bar .region-audio-sync{flex-shrink:0;border:1px solid #82b9d4;border-radius:3px;padding:2px 5px;color:#dcf1ff;background:#254b61;font-size:10px;pointer-events:none}
+.region-bounds{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:center;margin:8px 0 12px}
+.region-bounds label{gap:5px}.region-bounds input[type=number]{width:100%;min-width:65px}.region-bounds [data-timeline-unit]{font-size:10px;color:var(--muted)}
+.region-method{display:flex;gap:8px;align-items:center;padding:10px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin-bottom:10px}
+.region-method>label{flex:1}.region-method select{width:100%;flex:1}.region-method button{flex:none;font-size:11px;padding:7px 8px}.region-method button[aria-pressed=true]{color:var(--mint);border-color:#518674}
+#regionForm .region-group{border:1px solid var(--line);border-radius:6px;padding:10px;margin:8px 0;background:#182a34}
+.region-group-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.region-group-heading label{font-weight:600}.region-group-heading>span{white-space:nowrap}
+.target-choice{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}.target-choice select{width:100%}
+#regionForm .region-group p{margin:7px 0 0;font-size:11px;line-height:1.45;overflow-wrap:anywhere}#regionForm .region-group summary{font-weight:600}
+#regionForm .region-group .stacked{margin:10px 0}.region-measure{margin:10px 0}.region-measure select{width:100%;flex:1}
+#regionForm select{max-width:100%}#regionForm .region-actions{gap:6px;margin:10px 0 0}#regionForm .region-actions button{font-size:11px;padding:6px 8px}
+@media(max-width:420px){.region-bounds{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.region-bounds>button{grid-column:1/-1}.region-group-heading{flex-wrap:wrap}.region-method{flex-wrap:wrap}.region-method>label{flex-basis:100%}}
+
+/* One toolbar for the title and actions; occasional controls open over the view. */
+.editor-header{padding:0 0 8px;margin:0 0 8px;background:none;gap:12px;flex-wrap:wrap;align-items:center}
+.editor-header .workspace-title{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;flex:1 1 190px;min-width:0}
+.editor-header h1{font-size:15px}.editor-header #sourceName{max-width:none;font-size:11px}.editor-header #status{grid-column:1/-1;max-width:none;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
+.editor-header .topbar{margin:0;min-height:0;gap:6px;flex:0 1 auto;flex-wrap:wrap}.editor-header .layout-menu{margin:0}.editor-header #apply{min-width:0}.editor-header summary{padding:6px 9px;font-size:12px}
+.editor-header .automatic-popover{position:absolute;top:calc(100% + 6px);right:0;width:min(680px,calc(100vw - 32px));max-height:70vh;overflow:auto;padding:12px;background:#20313d;border:1px solid var(--line);border-radius:6px;box-shadow:0 4px 20px #0008;z-index:25}
+.automatic-popover .toolbar{margin:0;gap:10px}.automatic-popover p{line-height:1.5;margin-bottom:0;font-size:11px}.plan-menu .layout-tools{width:280px}
+#collapseTimeline{padding:0;background:none;border:0;color:inherit;font:inherit;font-weight:600}#collapseTimeline:focus-visible{outline:2px solid var(--mint);outline-offset:4px}
+#timelineBody[hidden],#timelineHelp[hidden]{display:none!important}
+@media(max-width:750px){.editor-header{gap:7px}.editor-header .workspace-title{flex-basis:100%}.editor-header .topbar{flex-basis:100%;gap:5px}.editor-header .automatic-menu{position:static}.editor-header .automatic-popover{position:absolute;top:auto;left:16px;right:16px;width:auto;margin-top:6px}.editor-header .plan-menu .layout-tools{left:0;right:auto;width:min(280px,85vw)}}
+/* Frequent manual corrections stay first in the region inspector. */
+.motion-marking{margin:0 0 10px;padding:9px;background:#172e37;border-color:#4e827f}
+.motion-marking .toolbar{gap:6px;margin:0 0 8px}
+.motion-marking [data-motion-tool][aria-pressed=true]{background:#2e6057;border-color:#8ac5b1}
+.motion-marking .region-measure{margin:0 0 8px}
+.motion-marking p{margin:5px 0 0}
+.mark-options{margin:0;padding:0;border:0}
+.mark-options summary{padding:5px;cursor:pointer}
+.mark-options label{margin-top:6px}
+.review-notes{margin:6px 0 0}
+.review-notes summary{cursor:pointer;font-size:12px;color:#adc3cd}
+.review-notes p{max-height:12rem;overflow:auto;overflow-wrap:anywhere}
+.motion-marking .mark-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.motion-marking .mark-actions button{padding:7px 5px;font-size:12px}
+.motion-marking .region-measure>.grow{flex:1 1 160px}
+.mark-options .toolbar{margin:6px 0}
+.region-group-heading{flex-wrap:wrap}

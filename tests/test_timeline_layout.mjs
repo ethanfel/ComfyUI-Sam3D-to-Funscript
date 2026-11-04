@@ -6,7 +6,7 @@ test("Saved view sizes are bounded and tolerate invalid or older local storage",
     for(const value of [undefined,null,"broken",{},[]])assert.deepEqual(layoutSettings(value),LAYOUT_DEFAULTS);
     assert.deepEqual(layoutSettings({wide:false,stage:99999,thumbnails:-1,tracking:NaN,split:99,overview:Infinity}),{...LAYOUT_DEFAULTS,wide:false,stage:1100,thumbnails:40,split:.8});
     const saved={wide:false,stage:650,split:.37,thumbnails:140,tracking:180,stabilization:120,overview:80};
-    assert.deepEqual(layoutSettings(JSON.parse(JSON.stringify(saved))),saved);
+    assert.deepEqual(layoutSettings(JSON.parse(JSON.stringify(saved))),{...LAYOUT_DEFAULTS,...saved});
     assert.equal(layoutSettings({...saved,split:null}).split,null);
 });
 test("Automatic preview sizing bounds the inspector for portrait and landscape clips",()=>{
@@ -26,4 +26,12 @@ test("Thumbnail density follows full-frame aspect and resized height, with bound
     assert.ok(thumbnailCount(1400,160,9/16)<thumbnailCount(1400,90,9/16));
     assert.equal(thumbnailCount(100000,40,.1),40);assert.equal(thumbnailCount(1,100,1),2);
     assert.ok(Number.isFinite(thumbnailCount(500,90,NaN)));
+});
+
+test("Collapsed timeline gives space to preview and keeps independent resize heights",()=>{
+    assert.ok(stageHeight(1080,80,{...LAYOUT_DEFAULTS,timelineCollapsed:true})>stageHeight(1080,80,LAYOUT_DEFAULTS)+200);
+    const view=layoutSettings({...LAYOUT_DEFAULTS,stage:420,timelineCollapsed:true,collapsedStage:820});
+    assert.equal(stageHeight(1080,80,view),820);
+    assert.equal(stageHeight(1080,80,{...view,timelineCollapsed:false}),420);
+    assert.equal(layoutSettings({...view,collapsedStage:99999}).collapsedStage,1100);
 });
