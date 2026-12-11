@@ -288,8 +288,11 @@ class S3F_ProcessingTimeline:
 
             try:
                 from .sam3d_funscript.image_target import library_context, prepare_targets
-                vision_context = lambda: library_context(info, output_root, submitted.get('vision_context', {}))
-                prepared = prepare_targets(info, plan, store.directory(session), operation, vision_context,
+                from .sam3d_funscript.vllm_client import tracking_options
+                def automatic_context():
+                    context, options = library_context(info, output_root, submitted.get('vision_context', {}))
+                    return context, tracking_options(options)
+                prepared = prepare_targets(info, plan, store.directory(session), operation, automatic_context,
                     use_cache=use_cache, interrupt=throw_exception_if_processing_interrupted,
                     progress=lambda text: progress({'stage': 'image_target', 'text': text}))
                 if prepared != plan:
@@ -303,7 +306,7 @@ class S3F_ProcessingTimeline:
                     mask_video_range=video_input_range(mask_video) if mask_video is not None else None,
                     **({'stabilization_errors': stabilization_errors} if stabilization_errors else {}),
                     **({'stabilization_reviews': stabilization_reviews} if stabilization_reviews else {}),
-                    vision_context=vision_context,
+                    vision_context=automatic_context,
                     progress=progress, interrupt=throw_exception_if_processing_interrupted)
                 result_path = publish_motion(result, editor_session, output_root, store.read(session),
                     preserve_main=submitted.get("preserve_main") is True, select_best=submitted.get('select_best') is True) if result is not None else None

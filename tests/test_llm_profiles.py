@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from sam3d_funscript import vllm_client as client
 from sam3d_funscript.foley import settings
-from sam3d_funscript.llm_profiles import FABLE, TURBO, SAMPLING, request_body
+from sam3d_funscript.llm_profiles import FABLE, QWEN4, TURBO, SAMPLING, request_body
 
 
 class Backends:
@@ -16,7 +16,7 @@ class Backends:
         self.states = {p['base_url']: dict(state='unloaded', model_loaded=False,
             process_running=False, inflight_requests=0, idle_offload_mode=mode,
             backend=backend, offload_releases_model_memory=True)
-            for p, mode, backend in [(FABLE,'level2','vllm'),(TURBO,'stop','ninfer')]}
+            for p, mode, backend in [(FABLE,'level2','vllm'),(TURBO,'stop','ninfer'),(QWEN4,'stop','vllm')]}
         self.started, self.finish = threading.Event(), threading.Event()
         self.block = False
 
@@ -63,6 +63,50 @@ class ProfilesTests(unittest.TestCase):
         options = settings({})
         self.assertEqual((options['base_url'],options['llm_model']), (FABLE['base_url'],FABLE['llm_model']))
         self.assertFalse(options['enable_thinking'])
+
+    def test_qwen4_tracking_uses_native_reasoning_and_releases_gpu(self):
+        opts = self.options(TURBO, enable_thinking=True)
+        with patch.object(client, 'worker_config', return_value={'tracking_vision_profile': QWEN4['id']}):
+            options = client.tracking_options(opts)
+        payload = {**self.payload, 'chat_template_kwargs': {'enable_thinking': False, 'other': 1}}
+        with client.CompletionSession(options, lambda: None, lambda _: None) as send:
+            send(payload)
+            send(payload)
+        calls = self.server.calls
+        self.assertEqual(sum(u.endswith('/load') for u, _ in calls), 1)
+        self.assertEqual(sum(u.endswith('/unload') for u, _ in calls), 1)
+        body = next(b for u, b in calls if u.endswith('/chat/completions'))
+        self.assertEqual(body['chat_template_kwargs'], {'reasoning_effort': 'off', 'other': 1})
+        self.assertEqual(body['model'], QWEN4['llm_model'])
+        self.assertEqual(body['max_tokens'], payload['max_tokens'])
+        self.assertEqual(body['response_format'], payload['response_format'])
+        self.assertFalse(self.server.states[QWEN4['base_url']]['process_running'])
+        self.assertEqual(request_body(QWEN4['base_url'], QWEN4['llm_model'], payload,
+                                      {'enable_thinking': True})['chat_template_kwargs']['reasoning_effort'], 'low')
+        self.assertEqual(opts, self.options(TURBO, enable_thinking=True))
+
+    def test_tracking_waits_for_a_concurrent_qwen_request_before_offload(self):
+        state = self.server.states[QWEN4['base_url']]
+        state.update(state='loading', process_running=True, inflight_requests=1)
+        steps = iter([dict(state='ready', model_loaded=True), dict(inflight_requests=0)])
+        def finish(_):
+            self.assertFalse(any(u.endswith('/unload') for u, _ in self.server.calls))
+            state.update(next(steps))
+        with patch.object(client, 'is_local', side_effect=lambda url: url == QWEN4['base_url']), \
+                patch.object(client.time, 'sleep', side_effect=finish):
+            client.offload_local(self.options(QWEN4), lambda: None, lambda _: None)
+        self.assertTrue(client.released(state))
+        self.assertEqual(sum(u.endswith('/unload') for u, _ in self.server.calls), 1)
+
+    def test_tracking_wait_can_be_cancelled_without_unloading_a_busy_model(self):
+        state = self.server.states[QWEN4['base_url']]
+        state.update(state='ready', model_loaded=True, process_running=True, inflight_requests=1)
+        def stop():
+            raise InterruptedError
+        with self.assertRaises(InterruptedError):
+            client.wait_for_tracking_idle(client.OnDemand(QWEN4['base_url'], stop, str), state, stop, str)
+        self.assertTrue(state['model_loaded'])
+        self.assertFalse(self.server.calls)
 
     def test_turbo_exact_identity_sampling_and_output_controls(self):
         original=copy.deepcopy(self.payload)

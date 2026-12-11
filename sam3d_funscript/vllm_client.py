@@ -12,7 +12,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener
-from .llm_profiles import PROFILES, TURBO, profile_for, request_body
+from .llm_profiles import FABLE, PROFILES, QWEN4, TURBO, profile_for, request_body
 
 FALLBACK_URL = 'http://127.0.0.1:8002/v1'
 TRANSIENT = {408, 429, 500, 502, 503, 504}
@@ -33,18 +33,33 @@ def backend_guard(url, check):
         if locked: BACKEND_LOCK.release()
 
 
-def shared_gpu_urls():
+def worker_config():
     try: config = json.loads(WORKER_CONFIG.read_text())
-    except FileNotFoundError: return ()
+    except FileNotFoundError: return {}
     except (OSError, ValueError) as error:
         raise ValueError('Could not read GPU sharing settings in motion-worker.json.') from error
-    values = config.get('shared_gpu_vllm_urls', []) if isinstance(config, dict) else None
+    if not isinstance(config, dict): raise ValueError('motion-worker.json must contain an object.')
+    return config
+
+
+def tracking_options(options):
+    profile_id = worker_config().get('tracking_vision_profile')
+    if not profile_id: return options
+    profile = next((p for p in PROFILES if p['id'] == profile_id), None)
+    if profile is None: raise ValueError('Unknown tracking_vision_profile in motion-worker.json.')
+    return {**options, 'base_url': profile['base_url'], 'llm_model': profile['llm_model'],
+            'enable_thinking': False, 'force_local': False}
+
+
+def shared_gpu_urls():
+    values = worker_config().get('shared_gpu_vllm_urls', [])
     if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
         raise ValueError('shared_gpu_vllm_urls must be a list of API base URLs.')
     urls = {normalize_url(v) for v in values}
     # These two profiles share the main GPU, including through Docker's LAN URL.
-    if urls.intersection(p['base_url'] for p in PROFILES):
-        urls.update(p['base_url'] for p in PROFILES)
+    existing = {FABLE['base_url'], TURBO['base_url']}
+    if urls.intersection(existing):
+        urls.update(existing)
     return urls
 
 
@@ -77,7 +92,9 @@ def is_local(url):
     try:
         if ipaddress.ip_address(host).is_loopback: return True
     except ValueError: pass
-    return normalize_url(url) in shared_gpu_urls()
+    url = normalize_url(url)
+    shared = shared_gpu_urls()
+    return url in shared or (QWEN4['base_url'] in shared and profile_for(url) is not None)
 
 
 def release_comfy():
@@ -286,9 +303,30 @@ def _managed_completion(url, payload, model, check, progress, timeout, research,
         controller.release()
 
 
+def wait_for_tracking_idle(controller, state, check, progress):
+    """Another Qwen client can wake the model after the annotation lease ends."""
+    deadline = time.monotonic() + 600
+    announced = False
+    while state.get('inflight_requests') or state['state'] in {
+            'loading', 'unloading', 'offloading', 'stopping', 'sleeping', 'waking'}:
+        check()
+        if time.monotonic() >= deadline:
+            raise Unavailable('Qwen4 is still busy after waiting for GPU handoff.')
+        if not announced:
+            progress('Waiting for active Qwen4 requests before GPU tracking…')
+            announced = True
+        time.sleep(.25)
+        state = controller.status()
+        if state is None:
+            raise HandoffError('Qwen4 stopped reporting its GPU state.')
+    return state
+
+
 def offload_local(options, check, progress):
     """Return idle local vLLM memory before another queued GPU operation."""
     urls = dict.fromkeys([options.get('base_url', ''), options.get('fallback_base_url', FALLBACK_URL), *shared_gpu_urls()])
+    if QWEN4['base_url'] in urls:
+        urls.update(dict.fromkeys(p['base_url'] for p in PROFILES))
     for url in urls:
         if not url or not is_local(url): continue
         check()
@@ -298,6 +336,8 @@ def offload_local(options, check, progress):
             if isinstance(error.reason, ConnectionRefusedError): continue
             raise
         if state is None: continue
+        if controller.profile is QWEN4:
+            state = wait_for_tracking_idle(controller, state, check, progress)
         if state.get('inflight_requests') or state['state'] not in {'ready','error','offloaded','unloaded'}:
             raise Unavailable('Local vLLM is busy. Retry speech extraction when it finishes, or choose CPU.')
         if released(state): continue
@@ -368,6 +408,12 @@ class CompletionSession:
         controller, self.controller = self.controller, None
         self.model = None
         if controller is not None:
+            if controller.profile is QWEN4 and controller.supported:
+                # Tracking sessions end at the boundary before the GPU tracker runs.
+                with backend_guard(self.url, lambda: None):
+                    controller.owned = True
+                    controller.release()
+                return
             if controller.owned: self.progress('Offloading vLLM after scene analysis…')
             controller.release()
 

@@ -9,7 +9,7 @@ from .video import fingerprint
 from .vllm_client import completion
 from .tracking_context import shot_context, EVIDENCE_GUIDANCE
 
-VERSION = 4
+VERSION = 5
 LANDMARKS = ('hand', 'penis_base', 'mouth', 'chin', 'pelvis', 'nipple', 'vulva', 'anus', 'toy', 'foot')
 SCENES = ('pelvic_motion', 'oral_motion', 'hand_motion', 'chest_motion', 'toy_motion', 'foot_motion', 'other', 'static', 'unclear')
 
@@ -113,6 +113,13 @@ def analyze_scene(info, region, root, context, options, *, use_cache=True, check
     samples = sample_frames(info, region, at, root, check)
     raw = locate_scene(samples, context, options, check, progress, request=request, fixed_frame=fixed_frame)
     result = validate_scene(raw, samples, (info['width'], info['height']))
+    verdict = None
+    if not result['single_shot'] and not fixed_frame and at_ms is None:
+        from .shot_continuity import check_shot
+        verdict = check_shot(info, region, root, options, check, progress, request)
+        if verdict['status'] == 'continuous':
+            # Correct only the shot flag. The usual landmark and motion checks still apply.
+            result = validate_scene({**raw, 'single_shot': True}, samples, (info['width'], info['height']))
     if fixed_frame and result['sample'] != 0:
         result.update(sample=0, target=None, reference=None, reason='No reliable placement on the selected frame. Choose another frame or use manual marks.')
     sample = samples[result.pop('sample')]
@@ -120,6 +127,10 @@ def analyze_scene(info, region, root, context, options, *, use_cache=True, check
     check()
     if fingerprint(info['source']['path']) != info['source']:
         raise ValueError('The video changed during scene analysis.')
+    if verdict is not None:
+        result['shot_check'] = verdict
+        if verdict.get('retryable'):
+            return result
     cache.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(cache, result)
     return result

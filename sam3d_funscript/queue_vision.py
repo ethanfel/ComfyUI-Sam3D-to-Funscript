@@ -7,14 +7,14 @@ from .image_target import vision_options
 from .processing_timeline import normalize_plan
 from .reference import source_info
 from .scene_cuts import detect_cuts
-from .vllm_client import CompletionSession, Unavailable
+from .vllm_client import CompletionSession, Unavailable, tracking_options
 from .tracking_context import TrackingContext
 
 
 def prefetch_scenes(folders, folder, entries, sensitivity, interrupt, progress, max_scenes=8):
     """Cache up to eight shots from four local clips, without editing their plans."""
     state = folders.read(folder)
-    options = vision_options(state.get('foley', {}).get('settings', {}))
+    options = tracking_options(vision_options(state.get('foley', {}).get('settings', {})))
     contexts = TrackingContext(folders.root, folder, state)
     count = 0
     cancelled = False

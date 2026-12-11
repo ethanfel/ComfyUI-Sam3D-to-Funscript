@@ -136,7 +136,13 @@ def apply_fallbacks(info, plan, root, projects, report, state, checkpoint, opera
                         progress=lambda text: emit('vision_fallback', region['id'], text=text), request=request)
                     if not scene['target']:
                         reason = scene['reason'] if scene['single_shot'] else 'Different shots detected; refine scene cuts before tracking.'
-                        row['vision_fallback'] = dict(status='review', scene=scene['scene'], reason=reason)
+                        row['vision_fallback'] = dict(status='review', scene=scene['scene'], motion=scene.get('motion'),
+                                                      single_shot=scene['single_shot'], reason=reason)
+                        if scene.get('shot_check'):
+                            row['vision_fallback']['shot_check'] = scene['shot_check']
+                            if not scene['single_shot']:
+                                reason = 'Shot continuity unconfirmed: ' + scene['shot_check']['reason']
+                                row['vision_fallback']['reason'] = reason
                         row.setdefault('review', []).append('Automatic point tracking: '+reason)
                         continue
                 work.update(key=key, image=image, scene=scene)

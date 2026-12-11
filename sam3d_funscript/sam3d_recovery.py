@@ -29,9 +29,11 @@ def needs_recovery(region, candidates, row, plan, operation):
     if any(p['metadata']['processing_coverage']!=[[region['start_ms'],region['end_ms']]] for p in candidates):return False
     if not images:
         scene=row.get('vision_fallback',{})
-        # No repeated tracking attempt across a known cut or a stationary shot.
-        return (scene.get('status') in ('review','retained','error') and scene.get('scene') not in ('static','other')
-                and 'Different shots' not in scene.get('reason',''))
+        single_shot = scene.get('single_shot', 'Different shots' not in scene.get('reason', ''))
+        verified_movement = (scene.get('shot_check', {}).get('status') == 'continuous'
+                             and scene.get('motion') in ('repeated', 'nonperiodic'))
+        return (scene.get('status') in ('review','retained','error') and single_shot
+                and scene.get('scene') != 'static' and (scene.get('scene') != 'other' or verified_movement))
     return not any(p['metadata'].get('automatic_candidate',{}).get('eligible',True)
         and p['metadata'].get('motion_validation',{}).get('status')!='review' for p in images)
 

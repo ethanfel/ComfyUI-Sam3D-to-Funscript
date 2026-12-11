@@ -23,6 +23,11 @@ unchanged recovery results and failures are cached. No fallback can recurse into
 another CoTracker pass. If both methods remain uncertain, the draft stays in
 manual review. Approved clips, locked regions, explicit anchor preferences and
 manual Main edits remain protected. Imported or detected cuts define separate shots.
+If visual guidance flags different shots inside one region, automatic tracking
+rescans that interval at high cut sensitivity. When the scan finds no boundary,
+a second visual check sees timestamped frames from the current clip alone.
+A continuous verdict allows the usual landmark checks and eligible fallback
+trackers to proceed. A cut or uncertain verdict keeps the region in review.
 The saved Foley vision connection examines up to three original frames per
 shot, identifies the motion and proposes a visible target/reference pair.
 Category and tag data are hints; points must be visible. Hidden or ambiguous
@@ -141,3 +146,63 @@ used for that comparison. This small test does not predict total queue throughpu
 Unit and browser checks cover per-cut isolation, direct mode without SAM3D,
 locks/manual choices, poor and nonperiodic curves, cache reuse, cancellation,
 queue mode persistence and grouped GPU release before tracking.
+
+## Qwen4 tracking on Unraid Power
+
+The Power worker can select Qwen4 for automatic target placement, shot lookahead
+and curve review. Set `tracking_vision_profile` to `qwen4_fp8` in the worker's
+`motion-worker.json`. Its managed endpoint is
+`http://192.168.1.12:18004/v1` and its model ID is
+`Qwen/Qwen4-35B-A3B-FP8`. Include the endpoint in `shared_gpu_vllm_urls` on
+the machine that runs both inference and tracking. Removing the profile setting
+restores the library's saved vision selection. Reading order, references and
+other Series Maker settings are independent of this worker setting.
+
+The [tracking server Dockerfile](../extras/qwen4-tracking/Dockerfile) uses
+the existing Unraid on-demand controller. Publish container port 8000 on host
+port 18004, mount the Hugging Face cache at `/models`, allow the NVIDIA GPU,
+provide at least 16 GiB shared memory and map `host.docker.internal` to the host
+gateway so the controller can check ComfyUI. The server defaults to
+`chat_template_kwargs.reasoning_effort="off"` and accepts up to 12 images per
+request. Automatic tracking preserves its per-stage sampling and output budgets.
+Consecutive annotations reuse the loaded model within a session. The session
+releases the inference process when it finishes so tracking can reclaim VRAM.
+Power keeps the on-demand controller running between jobs.
+
+On December 11, 2026, Power tested 12 four-second windows from different
+creators against their manually approved curves. Each Qwen4 run received the
+same three frames per window, the same placement prompt and an initial 3,600-token
+output budget. The Flash-Next comparison reused its saved placements for those
+frames. All runs used the same CoTracker and curve selector.
+
+| Placement model | Curves selected | Curves meeting the threshold | Median placement time with model loaded |
+| --- | ---: | ---: | ---: |
+| Flash-Next, saved placements | 9/12 | 6/12 | — |
+| Qwen4, reasoning off | 10/12 | 6/12 | 2.5 s |
+| Qwen4, low reasoning | 2/12 | 2/12 | 11.8 s |
+| Qwen4, high reasoning | 0/12 | 0/12 | 20.3 s |
+| Qwen4, high with capped requests retried at 8,192 tokens | 2/12 | 1/12 | 53.3 s including retries |
+
+A curve passed when it had correlation ≥ 0.80 with the approved curve, mean
+absolute position error ≤ 15 and tracked coverage ≥ 85%. Four low-reasoning
+and nine high-reasoning requests exhausted the initial output budget. All nine
+capped high-reasoning requests returned an empty final answer. Six completed on
+retry. One produced a passing curve for a clip where reasoning off had yielded
+no curve. All Qwen4 runs confirmed full model
+unload before CoTracker started. These measurements cover target placement and
+curve selection on short windows. Full clips can contain additional cuts and
+tracking failures.
+
+### Measuring changes against approved scripts
+
+Run `python scripts/compare_draft_curves.py paired-curves.json` on a local
+export of matched intervals. Each row has `start_ms`, `end_ms`, an
+`approved` action list, and `before` and `after` results containing
+`actions` and a `coverage` fraction. Use an empty action list for a
+failed attempt. Keep the approved script separate from model inputs.
+
+The comparison samples the original timeline every 40 ms. It keeps missing
+or flat results in the total and calculates mean position error, correlation
+and turning-point F1 on intervals with motion in both versions. A matched
+turn must have the same direction and be within 120 ms of its counterpart.
+The pass threshold is the same as in the table above.
