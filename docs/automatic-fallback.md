@@ -169,6 +169,19 @@ Consecutive annotations reuse the loaded model within a session. The session
 releases the inference process when it finishes so tracking can reclaim VRAM.
 Power keeps the on-demand controller running between jobs.
 
+The tracking image gives vLLM up to ten seconds to finish cleanup on shutdown.
+This grace period is separate from the controller's ten-minute idle timer.
+During startup, the image runs vLLM's built-in mixed prefill and decode warmup
+at six intermediate token counts. These batches exercise attention and expert
+routing before clients connect. The extra warmup is specific to the pinned
+NVIDIA Qwen4 engine. Recheck the build hook when updating vLLM.
+
+To verify a deployment, wait for the GPU and ComfyUI queue to be idle. Check
+for `Qwen4 intermediate prefill warmup` before the server reports ready. Send
+a short text request and a multi-image request, then unload the idle server.
+Check for first-request compilation warnings, forced EngineCore termination and
+leftover semaphore warnings. Confirm GPU memory returns to its pre-load level.
+
 On December 11, 2026, Power tested 12 four-second windows from different
 creators against their manually approved curves. Each Qwen4 run received the
 same three frames per window, the same placement prompt and an initial 3,600-token
